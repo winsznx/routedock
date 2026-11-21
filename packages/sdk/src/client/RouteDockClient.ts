@@ -11,7 +11,7 @@ import {
   type AgentVaultConfig,
 } from './AgentVault.js'
 import { prepareNulthSigner, NulthPolicyError, type NulthVaultConfig } from './NulthVault.js'
-import type { PaymentResult, SessionHandle, SessionOptions, RouteDockManifest, PaymentMode, EstimateCostResult, PreflightResult, UrlPreflightResult, PreflightModeCost, AssetConfig } from '../types.js'
+import type { PaymentResult, SessionHandle, SessionOptions, RouteDockManifest, PaymentMode, EstimateCostResult, PreflightResult, UrlPreflightOptions, UrlPreflightResult, PreflightModeCost, AssetConfig } from '../types.js'
 import {
   RouteDockInsufficientBalanceError,
   RouteDockManifestError,
@@ -185,7 +185,9 @@ export interface RouteDockClientConfig {
    * manifest's `payee` must equal this value or payment is refused with
    * `RouteDockSignatureError`. Without it, a self-signed manifest proves nothing
    * about who served it, so set this whenever you obtained a provider address
-   * from a registry.
+   * from a registry. Per-call `expectedPayee` on pay(), estimateCost(),
+   * preflight(url, options) or openSession() overrides this default for that
+   * call, so one client can bind multiple providers while sharing a spend cap.
    */
   expectedPayee?: string
 
@@ -343,7 +345,7 @@ export class RouteDockClient {
    * Check a provider before committing to a payment. Neither form submits a
    * transaction or moves money.
    *
-   * - `preflight(url)` fetches and validates the provider's manifest and
+   * - `preflight(url, options?)` fetches and validates the provider's manifest and
    *   returns the asset-eligible modes for that URL, their estimated costs, and
    *   deprecation/sunset flags. It does not check the payer's trustline.
    *   Throws the same manifest errors as `pay()` / `estimateCost()` when the
@@ -354,7 +356,7 @@ export class RouteDockClient {
    *   (regions, latency hints, capabilities). For approval gates and manual
    *   trustline remediation.
    */
-  preflight(url: string): Promise<UrlPreflightResult>
+  preflight(url: string, options?: UrlPreflightOptions): Promise<UrlPreflightResult>
   preflight(
     manifest: RouteDockManifest,
     mode?: PaymentMode,
@@ -362,11 +364,14 @@ export class RouteDockClient {
   ): Promise<PreflightResult>
   async preflight(
     target: string | RouteDockManifest,
-    mode?: PaymentMode,
+    modeOrOptions?: PaymentMode | UrlPreflightOptions,
     endpoint?: string,
   ): Promise<PreflightResult | UrlPreflightResult> {
-    if (typeof target === 'string') return this._preflightUrl(target)
+    if (typeof target === 'string') {
+      return this._preflightUrl(target, typeof modeOrOptions === 'object' ? modeOrOptions : undefined)
+    }
     const manifest = target
+    const mode = typeof modeOrOptions === 'string' ? modeOrOptions : undefined
     assertManifestValid(manifest)
     const selected: AssetConfig = mode
       ? selectAsset(manifest, mode, endpoint)
@@ -394,9 +399,9 @@ export class RouteDockClient {
   }
 
   /** Manifest-only preflight for a URL — no trustline check, no payment. */
-  private async _preflightUrl(url: string): Promise<UrlPreflightResult> {
+  private async _preflightUrl(url: string, options?: UrlPreflightOptions): Promise<UrlPreflightResult> {
     const baseUrl = new URL(url).origin
-    const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, this.expectedPayee)
+    const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, options?.expectedPayee ?? this.expectedPayee)
     assertEndpointActive(manifest, url)
 
     const eligibleModes = manifest.modes.filter((mode) => getEligibleAssets(manifest, mode, url).length > 0)

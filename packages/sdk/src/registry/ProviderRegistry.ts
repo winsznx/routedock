@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { OnChainRegistry } from './OnChainRegistry.js'
-import { fetchManifest } from '../client/ModeRouter.js'
+import { fetchManifest, type ModeSelectOptions } from '../client/ModeRouter.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { HORIZON_URLS } from '../network.js'
 import type { RouteDockManifest } from '../types.js'
@@ -386,5 +386,10 @@ export class ProviderRegistry {
   async fetchProviderManifest(record: ProviderRecord): Promise<RouteDockManifest> {
     const baseUrl = new URL(record.base_url).origin
     return fetchManifest(baseUrl, undefined, undefined, record.payee)
+  }
+
+  /** Keep this record's trust anchor on pay, estimateCost, preflight or openSession calls. */
+  paymentOptions(record: ProviderRecord): Pick<ModeSelectOptions, 'expectedPayee'> {
+    return { expectedPayee: record.payee }
   }
 }

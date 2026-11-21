@@ -714,11 +714,19 @@ const providers = await registry.listProviders()
 // Bind the payment itself to the registered payee, per call:
 const provider = providers[0]!
 await client.pay(`${provider.base_url}/price`, { expectedPayee: provider.payee })
+
+// Or reuse one shared spend cap across discovered providers:
+for (const record of providers) {
+  const options = registry.paymentOptions(record) // { expectedPayee: record.payee }
+  const endpoint = new URL('/price', record.base_url).href
+  await client.preflight(endpoint, options)
+  await client.pay(endpoint, options)
+}
 ```
 
 By default only operator-verified Supabase rows are returned. Each record
 carries the registered `payee`. Pass it as the per-call `expectedPayee` of
-`estimateCost`, `pay` or `openSession` (it overrides the client-wide
+`estimateCost`, `preflight(url, options)`, `pay` or `openSession` (it overrides the client-wide
 `expectedPayee`): the manifest that call fetches must be signed by that key, or
 `RouteDockSignatureError` is thrown before anything is paid or signed, even if
 the provider serves a different manifest to each request. The MCP server does
