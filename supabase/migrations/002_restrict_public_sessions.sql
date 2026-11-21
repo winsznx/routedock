@@ -23,10 +23,17 @@ GRANT SELECT ON public_sessions TO anon, authenticated;
 
 -- Realtime publishes whole changed rows. Do not publish `sessions` because rows
 -- contain last_signature, a broadcastable channel-close authorization.
+-- A fresh project may already omit sessions. ALTER PUBLICATION does not
+-- support DROP TABLE IF EXISTS, so guard its valid DROP TABLE form.
 DO $$
 BEGIN
-  IF EXISTS (SELECT 1 FROM pg_publication_tables
-             WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'sessions') THEN
-    ALTER PUBLICATION supabase_realtime DROP TABLE sessions;
+  IF EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime'
+      AND schemaname = 'public'
+      AND tablename = 'sessions'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime DROP TABLE public.sessions;
   END IF;
-END $$;
+END;
+$$;
