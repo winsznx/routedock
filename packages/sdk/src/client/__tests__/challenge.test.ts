@@ -179,3 +179,94 @@ describe('checkChargeChallenge', () => {
     assert.equal(charge({ ...request, recipient: CHARGE_PAYEE }, withOverride), null)
   })
 })
+
+describe('challenge guards — scoped asset contract policy', () => {
+  const scopedContract = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC'
+  const policy = { assetContract: scopedContract }
+
+  it('accepts x402 in the selected asset instead of the root contract', () => {
+    assert.equal(
+      checkX402Accept(accept({ asset: scopedContract }), manifest(), 'stellar:testnet', X402_PRICE, policy),
+      null,
+    )
+  })
+
+  it('filters out root x402 assets when the selected asset is different', () => {
+    const scoped = accept({ asset: scopedContract })
+    assert.deepEqual(
+      filterX402Accepts([accept(), scoped], manifest(), 'stellar:testnet', X402_PRICE, policy),
+      [scoped],
+    )
+  })
+
+  it('accepts MPP charge in the selected asset and refuses the root asset', () => {
+    const request = { amount: '8000', recipient: PAYEE, currency: scopedContract }
+    assert.equal(checkChargeChallenge(request, manifest(), 'stellar:testnet', CHARGE_PRICE, policy), null)
+    assert.equal(
+      checkChargeChallenge({ ...request, currency: ASSET_CONTRACT }, manifest(), 'stellar:testnet', CHARGE_PRICE, policy)?.reason,
+      'challenge_asset_mismatch',
+    )
+  })
+
+  it('still binds payee, network and amount when a scoped asset is supplied', () => {
+    assert.equal(
+      checkX402Accept(accept({ asset: scopedContract, payTo: CHARGE_PAYEE }), manifest(), 'stellar:testnet', X402_PRICE, policy)?.reason,
+      'challenge_payee_mismatch',
+    )
+    assert.equal(
+      checkX402Accept(accept({ asset: scopedContract, network: 'stellar:pubnet' }), manifest(), 'stellar:testnet', X402_PRICE, policy)?.reason,
+      'challenge_network_mismatch',
+    )
+    assert.equal(
+      checkX402Accept(accept({ asset: scopedContract, amount: '100001' }), manifest(), 'stellar:testnet', X402_PRICE, policy)?.reason,
+      'challenge_amount_exceeds_manifest',
+    )
+  })
+})
+
+describe('caller payment ceilings', () => {
+  it('refuses x402 above maxAmount even when it is within the manifest price', () => {
+    // #given / #when: the unsigned challenge is cheaper than the manifest but over the caller's limit.
+    const rejection = checkX402Accept(accept({ amount: '60000' }), manifest(), 'stellar:testnet', X402_PRICE, {
+      maxAmount: '0.005',
+    })
+    // #then: the caller ceiling has a distinct policy reason.
+    assert.equal(reason(rejection), 'max_amount_exceeded')
+  })
+
+  it('filters over-ceiling x402 alternatives before the signer chooses one', () => {
+    const good = accept({ amount: '50000' })
+    const allowed = filterX402Accepts(
+      [accept({ amount: '60000' }), good], manifest(), 'stellar:testnet', X402_PRICE,
+      { maxAmount: '0.005' },
+    )
+    assert.deepEqual(allowed, [good])
+  })
+
+  it('refuses mpp-charge above maxAmount even when it is within the manifest price', () => {
+    const rejection = checkChargeChallenge({
+      amount: '6000', currency: ASSET_CONTRACT, recipient: PAYEE,
+    }, manifest(), 'stellar:testnet', CHARGE_PRICE, { maxAmount: '0.0005' })
+    assert.equal(reason(rejection), 'max_amount_exceeded')
+  })
+
+  it('accepts the exact ceiling and keeps the stricter manifest bound', () => {
+    assert.equal(checkX402Accept(accept({ amount: '50000' }), manifest(), 'stellar:testnet', X402_PRICE, {
+      maxAmount: '0.0050000',
+    }), null)
+    assert.equal(reason(checkX402Accept(accept({ amount: '100001' }), manifest(), 'stellar:testnet', X402_PRICE, {
+      maxAmount: '1',
+    })), 'challenge_amount_exceeds_manifest')
+  })
+
+  it('fails closed on malformed caller ceilings', () => {
+    for (const maxAmount of ['abc', '-1', '0.00000001']) {
+      assert.equal(reason(checkX402Accept(accept(), manifest(), 'stellar:testnet', X402_PRICE, {
+        maxAmount,
+      })), 'max_amount_invalid')
+      assert.equal(reason(checkChargeChallenge({
+        amount: '8000', currency: ASSET_CONTRACT, recipient: PAYEE,
+      }, manifest(), 'stellar:testnet', CHARGE_PRICE, { maxAmount })), 'max_amount_invalid')
+    }
+  })
+})

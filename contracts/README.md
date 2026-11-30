@@ -11,13 +11,25 @@ The RouteDock agent vault is a Soroban smart contract account built on top of
 
 ### Policies
 
-1. **Daily USDC cap** — rejects any transfer that would exceed the configured daily spend limit.
-2. **Endpoint allowlist and per-payee caps** — rejects recipients outside the allowlist and enforces each payee's daily sub-cap.
+1. **Daily USDC cap** — a trailing 17,280-ledger (about 24 h) window: rejects any transfer that would push the spend accepted in the last 17,280 ledgers above the configured limit. It is not a calendar bucket, so spending the whole cap just before a boundary does not free the cap again just after it (see [Trailing spend window](#trailing-spend-window)).
+2. **Endpoint allowlist and per-payee caps** — rejects recipients outside the allowlist and enforces each payee's sub-cap over the same trailing 17,280-ledger window.
 3. **Session key with expiry** — the agent signing key expires at a configured ledger sequence.
-4. **Lifetime USDC cap** — optionally bounds total lifetime spend without resetting on day boundaries.
+4. **Lifetime USDC cap** — optionally bounds total lifetime spend; it never ages out.
 5. **Freeze and two-step admin transfer** — support emergency control while preventing a mistyped admin transfer from orphaning the vault.
 
 All signed authorizations are default-deny: only SAC `transfer` contexts accepted by the policies above can pass `__check_auth`.
+
+### Trailing spend window
+
+The daily cap and each payee's sub-cap bound the spend accepted in **any** 17,280-ledger window, not within a fixed `ledger / 17,280` bucket. A fixed bucket let a leaked agent key spend the full cap on the last ledger of one bucket and the full cap again on the first ledger of the next (twice the configured limit, on a boundary anyone can predict).
+
+Each counter is a ring of 25 sub-buckets of 720 ledgers (about one hour), stored as one temporary-storage entry per counter: `(SPEND_PREFIX,)` for the global cap and `(PAYEE_SPEND_PREFIX, payee)` per payee. A payment is added to the sub-bucket of the current ledger, sub-buckets that have aged out are zeroed on the next payment, and a transfer is rejected when `sum(ring) + amount` exceeds the cap (`DailyCapExceeded` / `PayeeCapExceeded`).
+
+- **Bound:** the spend accepted in any 17,280-ledger window is at most the cap.
+- **Conservative error:** a payment stays counted until its sub-bucket ages out, which is at most 720 ledgers (one sub-bucket) after the exact 17,280-ledger window ends. Spend made at ledger 17,279 is counted through ledger 34,559 and free again at 34,560. The ring has 25 slots rather than 24 so that error is never in the unsafe direction.
+- **`payment_authorized.daily_cumulative`** is the spend inside the trailing window, including that payment.
+- **TTL:** each counter's TTL is re-extended to 18,000 ledgers (25 sub-buckets) on every write, which covers every payment it still counts.
+- **Upgrading:** the counters use new storage keys. When a window does not exist yet, it is seeded from the old counter for the current `ledger / 17,280` bucket (`(SPEND_PREFIX, day_bucket)` or `(PAYEE_SPEND_PREFIX, day_bucket, payee)`), so that spend stays counted after a timelocked upgrade. It counts from the ledger it is read, so it can stay counted longer than the exact window. Old counters from earlier buckets are not read: if a counter's first payment after the upgrade falls in a later bucket than its last pre-upgrade spend, that spend is not counted.
 
 ### Storage layout and migration
 
@@ -31,9 +43,11 @@ bytes do not grow with the total allowlist.
 
 `allowlist_sub_cap(payee)` returns `Some(sub_cap)` for an allowed payee and
 `None` for a removed or absent entry. It replaces the full-map `allowlist()`
-view. Index `allowlist_updated` events for enumeration: constructor and
-migration entries emit `Some(sub_cap)`, updates replace that value, and removals
-emit `None`. There is no instance-resident address index or aggregate 64 KiB
+view. Index the constructor's `vault_initialized` event for the initial
+allowlist and apply each `allowlist_updated` event's `(previous, new)` pair.
+Migration emits `(Some(sub_cap), Some(sub_cap))` for each preserved payee.
+Negative legacy caps are dropped and emit `(Some(previous), None)`, as do
+ordinary removals. There is no instance-resident address index or aggregate 64 KiB
 allowlist entry limit; constructor batches and individual transactions still
 have the network's resource limits.
 
@@ -74,6 +88,15 @@ A replacement proposal replaces the current target and restarts the full delay. 
 The old immediate `upgrade(new_wasm_hash)` entry point has been removed. A contract already running the old Wasm needs one unavoidable bootstrap call through that old interface before it can expose this timelock; new deployments are protected from genesis.
 
 This mechanism gives users notice before the enforcement code changes. It does **not** make the single-admin model trustless: the admin can still rotate agent keys and change caps, allowlists, expiry, and freeze state. Every target Wasm hash must be reviewed, and operators should monitor upgrade events.
+
+### Recording session settlements
+
+`record_session_settlement(channel_id, payer, payee, cumulative_amount, voucher_count)` emits `session_settled`. It is signed by the allowlisted `payee`, not the admin.
+
+- **Frozen vaults reject it.** The call fails with `ContractFrozen` before any auth check, so freeze stops settlement records as well as agent transfers.
+- **Once per channel.** A persistent per-`channel_id` marker (its TTL tracks the instance TTL) makes a second call for the same channel fail with `SettlementAlreadyRecorded` (error code 17, appended after the existing codes 1-16) and emit nothing. Because the marker is keyed by `channel_id` alone, whichever allowlisted payee records a channel first owns that channel's record.
+- **Instance TTL.** The call bumps the instance TTL after its auth check, like the admin entrypoints.
+- **Payee-asserted fields.** `payer`, `cumulative_amount` and `voucher_count` are supplied by the payee and are **not verified on-chain**. Unlike `payment_authorized`, which comes from `__check_auth` and reflects enforced spend, `session_settled` should be checked against the channel close transaction before it is trusted for reconciliation. Binding them to the channel contract would need a cross-contract read of the channel state and is not done here.
 
 ### Prerequisites
 

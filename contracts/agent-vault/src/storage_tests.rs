@@ -7,9 +7,9 @@ use soroban_sdk::{
     auth::ContractContext,
     testutils::{
         storage::{Instance as _, Persistent as _},
-        Address as _, EnvTestConfig, Ledger, MockAuth, MockAuthInvoke,
+        Address as _, EnvTestConfig, Events as _, Ledger, MockAuth, MockAuthInvoke,
     },
-    IntoVal,
+    IntoVal, TryFromVal,
 };
 
 struct Vault {
@@ -168,7 +168,7 @@ fn admin_allowlist_upsert_extends_its_persistent_entry() {
     let client = AgentVaultClient::new(&env, &vault.id);
     env.ledger().set_sequence_number(env.ledger().sequence() + 600_000);
     assert!(persistent_ttls(&env, &vault, &payee).0 < INSTANCE_TTL_THRESHOLD);
-    mock_admin(&env, &vault, "add_to_allowlist", (&payee, 7_000_000_i128).into_val(&env));
+    env.mock_all_auths();
     client.add_to_allowlist(&payee, &7_000_000);
     assert_eq!(client.allowlist_sub_cap(&payee), Some(7_000_000));
     assert_eq!(persistent_ttls(&env, &vault, &payee).0, INSTANCE_TTL_EXTEND_TO);
@@ -192,7 +192,7 @@ fn ttl_hysteresis_leaves_recent_instance_and_payee_ttls_alone() {
 }
 
 #[test]
-fn migration_preserves_payees_nonzero_spend_and_daily_counters_once() {
+fn migration_preserves_payees_nonzero_spend_and_trailing_windows_once() {
     let env = test_env();
     let vault = register(&env, 2);
     let payee = vault.payees.get(0).unwrap();
@@ -211,12 +211,50 @@ fn migration_preserves_payees_nonzero_spend_and_daily_counters_once() {
     env.as_contract(&vault.id, || {
         assert!(!env.storage().instance().has(&LIST_KEY));
         assert!(!env.storage().instance().has(&LIFETIME_SPEND_KEY));
-        assert_eq!(env.storage().temporary().get::<_, i128>(&(SPEND_PREFIX, 0_u32)), Some(43));
+        let temporary = env.storage().temporary();
+        let global: SpendWindow = temporary.get(&(SPEND_PREFIX,)).unwrap();
+        let per_payee: SpendWindow = temporary.get(&(PAYEE_SPEND_PREFIX, payee.clone())).unwrap();
+        assert_eq!(global.total(), 43);
+        assert_eq!(per_payee.total(), 43);
     });
     assert_eq!(payment(&env, &vault, &payee, 57), Ok(()));
     mock_admin(&env, &vault, "migrate_storage", ().into_val(&env));
     assert_eq!(client.try_migrate_storage(), Err(Ok(Error::StorageAlreadyMigrated.into())));
     assert_eq!(client.get_lifetime_spend(), 100);
+}
+
+#[test]
+fn migration_removes_negative_legacy_caps_and_preserves_valid_payees() {
+    let env = test_env();
+    let vault = register(&env, 2);
+    let valid = vault.payees.get(0).unwrap();
+    let invalid = vault.payees.get(1).unwrap();
+    let client = AgentVaultClient::new(&env, &vault.id);
+    assert_eq!(payment(&env, &vault, &valid, 43), Ok(()));
+    legacy_layout(&env, &vault);
+    env.as_contract(&vault.id, || {
+        let instance = env.storage().instance();
+        let mut allowlist: Map<Address, i128> = instance.get(&LIST_KEY).unwrap();
+        allowlist.set(invalid.clone(), -1);
+        instance.set(&LIST_KEY, &allowlist);
+    });
+
+    mock_admin(&env, &vault, "migrate_storage", ().into_val(&env));
+    assert_eq!(client.migrate_storage(), 0);
+    let removal = env.events().all().iter().any(|(contract, topics, data)| {
+        contract == vault.id
+            && topics.get(0).and_then(|value| Symbol::try_from_val(&env, &value).ok())
+                == Some(Symbol::new(&env, EVT_ALLOWLIST_UPDATED))
+            && topics.get(1).and_then(|value| Address::try_from_val(&env, &value).ok())
+                == Some(invalid.clone())
+            && <(Option<i128>, Option<i128>)>::try_from_val(&env, &data).ok()
+                == Some((Some(-1), None))
+    });
+    assert!(removal);
+    assert_eq!(client.allowlist_sub_cap(&invalid), None);
+    assert_eq!(client.allowlist_sub_cap(&valid), Some(5_000_000));
+    assert_eq!(client.get_lifetime_spend(), 43);
+    assert_eq!(payment(&env, &vault, &invalid, 1), Err(Error::PayeeNotAllowed));
 }
 
 #[test]
@@ -286,11 +324,11 @@ fn frozen_admin_traffic_keeps_the_lifetime_counter_alive() {
     let vault = register(&env, 1);
     let payee = vault.payees.get(0).unwrap();
     env.ledger().set_sequence_number(env.ledger().sequence() + 600_000);
-    let before = persistent_ttls(&env, &vault, &payee).0;
-    assert!(before < INSTANCE_TTL_THRESHOLD);
-    mock_admin(&env, &vault, "freeze", ().into_val(&env));
+    let (payee_before, lifetime_before) = persistent_ttls(&env, &vault, &payee);
+    assert!(lifetime_before < INSTANCE_TTL_THRESHOLD);
+    env.mock_all_auths();
     AgentVaultClient::new(&env, &vault.id).freeze();
-    assert_eq!(persistent_ttls(&env, &vault, &payee), (before, INSTANCE_TTL_EXTEND_TO));
+    assert_eq!(persistent_ttls(&env, &vault, &payee), (payee_before, INSTANCE_TTL_EXTEND_TO));
 }
 
 #[test]
