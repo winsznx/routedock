@@ -43,10 +43,13 @@ fn register(env: &Env, count: u32) -> Vault {
     let client = AgentVaultClient::new(env, &vault.id);
     // Build large fixtures with individually bounded admin calls, just as an
     // operator grows an allowlist without an oversized constructor transaction.
+    // Record fixture auth without deploying a mock admin contract that would
+    // archive during the TTL tests' ledger jumps.
+    env.mock_all_auths();
     for payee in vault.payees.iter() {
-        mock_admin(env, &vault, "add_to_allowlist", (&payee, 5_000_000_i128).into_val(env));
         client.add_to_allowlist(&payee, &5_000_000);
     }
+    env.set_auths(&[]);
     vault
 }
 
