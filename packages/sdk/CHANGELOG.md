@@ -1,5 +1,27 @@
 # @routedock/routedock
 
+## 0.6.0
+
+### Minor Changes
+
+- [#772](https://github.com/winsznx/routedock/pull/772) [`f52ee74`](https://github.com/winsznx/routedock/commit/f52ee743184fe9955dd3ba2dfa18de4e22d3e85e) Thanks [@Yerimahjr](https://github.com/Yerimahjr)! - Scope the local spend accumulator by network, wallet and asset, and expand `~` in `FileSpendStore` paths ([#763](https://github.com/winsznx/routedock/issues/763)).
+
+  - `RouteDockClient` now passes a scope (`${network}:${walletPublicKey}:${asset}`) to `SpendStore.read`/`write`/`update`. `FileSpendStore` stores one accumulator per scope (`{ version: 2, scopes }`), so clients on different networks or wallets can share one file without sharing a cap. `SpendStore` gains an optional `scope` argument, so custom stores keep compiling; a store that ignores it pools all clients into one cap.
+  - `FileSpendStore` validates every scope record, and a legacy single record, with the [#760](https://github.com/winsznx/routedock/issues/760) validators and throws `RouteDockPolicyRejectError('local_spend_state_invalid')` for a malformed one (negative or non-integer total, bad date) instead of resetting the cap. `getSpendStatus()` reads the client's scope.
+  - A pre-scope spend file is adopted by the first scope that reads it, so today's total is not lost, and a one-time info line is logged.
+  - `new FileSpendStore('~/…')` expands a leading `~` with `os.homedir()` and resolves to an absolute path, exposed as `filePath`. Previously the file landed in a directory literally named `~` under the working directory.
+  - Exports `spendScopeKey` and `resolveSpendFilePath`.
+
+### Patch Changes
+
+- [#740](https://github.com/winsznx/routedock/pull/740) [`0b7407c`](https://github.com/winsznx/routedock/commit/0b7407cc93ec166db29a4fe9deba7690656fde35) Thanks [@joydeelish](https://github.com/joydeelish)! - Check maxAmount against the payment manifest before reserving spend and against the unsigned x402 or MPP charge challenge before signing. Pass MCP max_amount directly to pay so provider repricing cannot bypass the per-call limit.
+
+## 0.5.1
+
+### Patch Changes
+
+- [#743](https://github.com/winsznx/routedock/pull/743) [`9f2f5b6`](https://github.com/winsznx/routedock/commit/9f2f5b63df00b1cfd66c201832783bb10875c511) Thanks [@TS-mfon](https://github.com/TS-mfon)! - Honor endpoint-scoped assets in client mode selection, cost estimates, preflight, and payment challenge validation.
+
 ## 0.5.0
 
 ### Minor Changes
