@@ -1,5 +1,14 @@
 # @routedock/mcp-server
 
+## 0.3.1
+
+### Patch Changes
+
+- [#740](https://github.com/winsznx/routedock/pull/740) [`0b7407c`](https://github.com/winsznx/routedock/commit/0b7407cc93ec166db29a4fe9deba7690656fde35) Thanks [@joydeelish](https://github.com/joydeelish)! - Check maxAmount against the payment manifest before reserving spend and against the unsigned x402 or MPP charge challenge before signing. Pass MCP max_amount directly to pay so provider repricing cannot bypass the per-call limit.
+
+- Updated dependencies [[`0b7407c`](https://github.com/winsznx/routedock/commit/0b7407cc93ec166db29a4fe9deba7690656fde35), [`f52ee74`](https://github.com/winsznx/routedock/commit/f52ee743184fe9955dd3ba2dfa18de4e22d3e85e)]:
+  - @routedock/routedock@0.6.0
+
 ## 0.3.0
 
 ### Minor Changes
