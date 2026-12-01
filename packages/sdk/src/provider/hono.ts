@@ -40,6 +40,7 @@ import {
 import {
   channelClosedKey,
   channelClosedMarker,
+  channelDisputeKey,
   resolveChannelStateCheck,
   withCachedChannelStateCheck,
   type ChannelStateCheckOptions,
@@ -133,6 +134,14 @@ export interface RouteDockHonoOptions {
    * five Soroban RPC simulations; set `maxAgeMs` to reuse a recent read.
    */
   channelStateCheck?: ChannelStateCheckOptions
+  /**
+   * Soroban RPC URL for the mpp-session channel: the on-chain state check and
+   * every close RouteDock broadcasts (DELETE and dispute). Defaults to
+   * `@stellar/mpp`'s public endpoint for the network. The state check fails
+   * closed, so if this RPC is unreachable every paid voucher gets 402; point
+   * it at an RPC you run or trust on mainnet.
+   */
+  rpcUrl?: string
   /**
    * Called when the on-chain check sees `close_start` on the channel, meaning
    * the payer opened a refund window. RouteDock then closes the channel with
@@ -753,6 +762,15 @@ function createMppSessionHandlerState(
   // verifying when that one turns out valid.
   let pendingDispute: ChannelState | null = null
   let disputeSettling = false
+  let disputeHandled = false
+  const disputeKey = channelDisputeKey(sessionPricing.channelFactory)
+
+  // Keeps close work (the dispute close and the vault record) alive past the
+  // response. Single switch point for #758's background(c, ...) helper.
+  function keepAlive(promise: Promise<unknown>): void {
+    if (opts.waitUntil) opts.waitUntil(promise)
+    else void promise
+  }
 
   function buildChannelMethod(checkOnChainState: boolean): Method.AnyServer {
     return mppChannel({
@@ -762,6 +780,7 @@ function createMppSessionHandlerState(
       store: wrappedStore,
       sourceAccount: payeeKeypair.publicKey(),
       feePayer: channelAuthorizer(payeeKeypair),
+      ...(opts.rpcUrl ? { rpcUrl: opts.rpcUrl } : {}),
       ...(checkOnChainState
         ? {
             checkOnChainState: true,
@@ -835,6 +854,7 @@ function createMppSessionHandlerState(
       signature: hexToBytes(closeSig),
       feePayer: channelAuthorizer(payeeKeypair),
       network: networkId,
+      ...(opts.rpcUrl ? { rpcUrl: opts.rpcUrl } : {}),
     })
 
     // Clean close — suppress any orphan flagging for this session. Only
@@ -875,8 +895,7 @@ function createMppSessionHandlerState(
         },
         { logger, onCallbackError: opts.onCallbackError },
       )
-      if (opts.waitUntil) opts.waitUntil(settlement)
-      else void settlement
+      keepAlive(settlement)
     }
 
     sessionOpened = false
@@ -889,10 +908,42 @@ function createMppSessionHandlerState(
     return closeTxHash
   }
 
+
+  // Claims the one dispute response this channel gets. A channel in its
+  // refund window stays there, so every later voucher would otherwise
+  // rebroadcast a close and call onOrphaned('dispute') again. The claim is
+  // kept in memory and in the session store, so a
+  // recreated isolate on a shared `sessionStore` does not respond again.
+  async function claimDispute(): Promise<boolean> {
+    if (disputeHandled) return false
+    disputeHandled = true
+    try {
+      if (await innerStore.get(disputeKey)) return false
+      await innerStore.put(disputeKey, { detectedAt: new Date().toISOString() })
+    } catch (err) {
+      logger('error', '[mpp-session] Failed to record the dispute in the session store', {
+        error: err,
+      })
+    }
+    return true
+  }
+
   // The payer called close_start on-chain. Close now with the highest
   // verified voucher instead of waiting for the refund window to run out;
-  // if that fails, hand the session to the reconciler.
+  // if that fails, hand the session to the reconciler. Runs once per
+  // channel; later detections are ignored.
   function handleDispute(state: ChannelState): void {
+    if (disputeHandled || disputeSettling) return
+    disputeSettling = true
+    keepAlive(settleOnDispute(state).finally(() => { disputeSettling = false }))
+  }
+
+  async function settleOnDispute(state: ChannelState): Promise<void> {
+    await loadPersistedRecord()
+    // Nothing verified to close with yet: leave the claim open so the next
+    // verified voucher can respond.
+    if (!record || !record.signature) return
+    if (!(await claimDispute())) return
     logger('warn', '[mpp-session] Channel dispute detected on-chain', {
       channel: sessionPricing.channelFactory,
       closeEffectiveAtLedger: state.closeEffectiveAtLedger,
@@ -906,16 +957,6 @@ function createMppSessionHandlerState(
           opts.onCallbackError?.(err, 'onDisputeDetected')
         })
     }
-    if (disputeSettling) return
-    disputeSettling = true
-    const settlement = settleOnDispute().finally(() => { disputeSettling = false })
-    if (opts.waitUntil) opts.waitUntil(settlement)
-    else void settlement
-  }
-
-  async function settleOnDispute(): Promise<void> {
-    await loadPersistedRecord()
-    if (!record || !record.signature) return
     try {
       await settle(record.amount, record.signature)
     } catch (err) {

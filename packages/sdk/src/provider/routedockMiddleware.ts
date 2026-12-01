@@ -80,6 +80,14 @@ export interface RouteDockMiddlewareOptions {
    */
   channelStateCheck?: ChannelStateCheckOptions
   /**
+   * Soroban RPC URL for the mpp-session channel: the on-chain state check and
+   * every close RouteDock broadcasts (DELETE and dispute). Defaults to
+   * `@stellar/mpp`'s public endpoint for the network. The state check fails
+   * closed, so if this RPC is unreachable every paid voucher gets 402; point
+   * it at an RPC you run or trust on mainnet.
+   */
+  rpcUrl?: string
+  /**
    * Called when the on-chain check sees `close_start` on the channel. The
    * session is then closed with the highest verified voucher, or flagged
    * orphaned with reason `dispute` if that close fails.
@@ -182,6 +190,7 @@ export function routedock(opts: RouteDockMiddlewareOptions): RequestHandler {
           ...(opts.logger ? { logger: opts.logger } : {}),
           ...(opts.vaultSettlement ? { vaultSettlement: opts.vaultSettlement } : {}),
           ...(opts.channelStateCheck ? { channelStateCheck: opts.channelStateCheck } : {}),
+          ...(opts.rpcUrl ? { rpcUrl: opts.rpcUrl } : {}),
           ...(opts.onDisputeDetected ? { onDisputeDetected: opts.onDisputeDetected } : {}),
         }),
       )

@@ -57,13 +57,19 @@ function openChannelState(balance: bigint): MockChannelState {
 
 let channelState: MockChannelState = openChannelState(1_000_000n)
 let stateReads = 0
-let closeCalls: Array<{ amount: bigint; signature: Uint8Array }> = []
+let stateRpcUrls: Array<string | undefined> = []
+let stateReadError: Error | null = null
+let closeCalls: Array<{ amount: bigint; signature: Uint8Array; rpcUrl: string | undefined }> = []
+let closeAttempts = 0
+let closeError: Error | null = null
 
 const channelServerUrl = import.meta.resolve('@stellar/mpp/channel/server')
 mock.module(new URL('./State.js', channelServerUrl).href, {
   namedExports: {
-    getChannelState: async () => {
+    getChannelState: async (opts: { rpcUrl?: string }) => {
       stateReads++
+      stateRpcUrls.push(opts.rpcUrl)
+      if (stateReadError) throw stateReadError
       return channelState
     },
   },
@@ -73,8 +79,10 @@ const actualChannelServer = await import('@stellar/mpp/channel/server')
 mock.module('@stellar/mpp/channel/server', {
   namedExports: {
     ...actualChannelServer,
-    close: async (opts: { amount: bigint; signature: Uint8Array }) => {
-      closeCalls.push({ amount: opts.amount, signature: opts.signature })
+    close: async (opts: { amount: bigint; signature: Uint8Array; rpcUrl?: string }) => {
+      closeAttempts++
+      if (closeError) throw closeError
+      closeCalls.push({ amount: opts.amount, signature: opts.signature, rpcUrl: opts.rpcUrl })
       return 'mock-close-tx-hash'
     },
   },
@@ -160,6 +168,7 @@ type HarnessOptions = {
   onSessionOpen?: (channelId: string, payer: string | null) => Promise<void>
   onOrphaned?: (channelId: string, info: { reason: string }) => Promise<void>
   network?: 'testnet' | 'mainnet'
+  rpcUrl?: string
 }
 
 function sharedStore() {
@@ -279,7 +288,11 @@ after(async () => {
 beforeEach(() => {
   channelState = openChannelState(1_000_000n)
   stateReads = 0
+  stateRpcUrls = []
+  stateReadError = null
   closeCalls = []
+  closeAttempts = 0
+  closeError = null
 })
 
 for (const [name, factory] of adapters) {
@@ -347,20 +360,75 @@ for (const [name, factory] of adapters) {
         onOrphaned: async (_id, info) => { orphans.push(info.reason) },
       })
       assert.equal((await payVoucher(h, 1000n)).status, 200)
-      const realPush = closeCalls.push.bind(closeCalls)
-      closeCalls.push = () => { throw new Error('rpc down') }
+      closeError = new Error('rpc down')
 
       // #when a dispute is detected past the close-effective ledger
       channelState = { ...channelState, closeEffectiveAtLedger: 900 }
       const res = await payVoucher(h, 2000n)
       await settle()
-      closeCalls.push = realPush
 
       // #then the voucher is refused and the reconciler is told why
       // (Express and Fastify may already have flagged the session when the
       // first request's connection closed; the dispute flag still follows)
       assert.equal(res.status, 402)
       assert.equal(orphans.at(-1), 'dispute')
+    })
+
+    it('responds to a dispute once: a failed close is not retried on later vouchers', async () => {
+      // #given a session with a verified voucher and a close that keeps failing
+      const orphans: string[] = []
+      const disputes: string[] = []
+      const h = await make(factory, {
+        ...ENABLED,
+        onOrphaned: async (_id, info) => { orphans.push(info.reason) },
+        onDisputeDetected: (channelId) => { disputes.push(channelId) },
+      })
+      assert.equal((await payVoucher(h, 1000n)).status, 200)
+      closeError = new Error('rpc down')
+
+      // #when the payer calls close_start and three more vouchers arrive while
+      // the refund window is still open
+      channelState = { ...channelState, closeEffectiveAtLedger: 2000 }
+      for (const amount of [2000n, 3000n, 4000n]) {
+        assert.equal((await payVoucher(h, amount)).status, 200)
+        await settle()
+      }
+
+      // #then the close was tried once, and the hook and the dispute flag
+      // each fired once
+      assert.equal(closeAttempts, 1)
+      assert.equal(disputes.length, 1)
+      assert.equal(orphans.filter((r) => r === 'dispute').length, 1)
+    })
+
+    it('rejects with 402 and never runs the route when getChannelState throws', async () => {
+      // #given the check is on and the Soroban RPC is unreachable
+      stateReadError = new Error('fetch failed')
+      const h = await make(factory, ENABLED)
+
+      // #when a voucher well within the balance arrives
+      const res = await payVoucher(h, 1000n)
+
+      // #then the check fails closed: 402 and no paid content
+      assert.equal(res.status, 402)
+      assert.equal(h.routeCalls(), 0)
+      assert.ok(stateReads > 0, 'getChannelState must have been called')
+    })
+
+    it('sends rpcUrl to the state check and to the close', async () => {
+      // #given a provider pointed at its own Soroban RPC
+      const rpcUrl = 'https://rpc.example.test/soroban'
+      const h = await make(factory, { ...ENABLED, rpcUrl })
+      assert.equal((await payVoucher(h, 1000n)).status, 200)
+
+      // #when the session is closed by DELETE
+      assert.equal((await deleteClose(h)).status, 200)
+
+      // #then both the state read and the close used that RPC
+      assert.ok(stateRpcUrls.length > 0)
+      assert.ok(stateRpcUrls.every((u) => u === rpcUrl))
+      assert.equal(closeCalls.length, 1)
+      assert.equal(closeCalls[0]!.rpcUrl, rpcUrl)
     })
 
     it('after a DELETE close, a higher voucher gets 402 and does not reopen the session', async () => {
@@ -388,6 +456,32 @@ for (const [name, factory] of adapters) {
     })
   })
 }
+
+describe('Hono mpp-session dispute on a shared session store', () => {
+  it('does not respond to the same dispute again after the handler is recreated', async () => {
+    // #given a Hono provider on a shared store whose dispute close failed
+    const { map, store } = sharedStore()
+    const orphans: string[] = []
+    const onOrphaned = async (_id: string, info: { reason: string }) => { orphans.push(info.reason) }
+    const first = await honoHarness({ ...ENABLED, sessionStore: store, onOrphaned })
+    assert.equal((await payVoucher(first, 1000n)).status, 200)
+    closeError = new Error('rpc down')
+    channelState = { ...channelState, closeEffectiveAtLedger: 2000 }
+    assert.equal((await payVoucher(first, 2000n)).status, 200)
+    await settle()
+    assert.equal(closeAttempts, 1)
+    assert.ok(map.has(`routedock:session:dispute:${CHANNEL_CONTRACT}`))
+
+    // #when an evicted isolate comes back on the same store and sees the dispute
+    const second = await honoHarness({ ...ENABLED, sessionStore: store, onOrphaned })
+    assert.equal((await payVoucher(second, 3000n)).status, 200)
+    await settle()
+
+    // #then no second close and no second dispute flag
+    assert.equal(closeAttempts, 1)
+    assert.equal(orphans.filter((r) => r === 'dispute').length, 1)
+  })
+})
 
 describe('Hono mpp-session channel store after close', () => {
   it('writes stellar:channel:closed:<channel> with the close tx and amount', async () => {

@@ -40,6 +40,15 @@ export function channelClosedKey(channel: string): string {
   return `stellar:channel:closed:${channel}`
 }
 
+/**
+ * Store key RouteDock writes once it has responded to a dispute on a channel,
+ * so later vouchers that still see `close_start` don't rebroadcast a close or
+ * flag the session again. A channel in its refund window never leaves it.
+ */
+export function channelDisputeKey(channel: string): string {
+  return `routedock:session:dispute:${channel}`
+}
+
 /** Store key mppx caches the last on-chain channel state under. */
 export function channelStateKey(channel: string): string {
   return `stellar:channel:state:${channel}`

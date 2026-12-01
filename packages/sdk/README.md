@@ -430,6 +430,18 @@ never runs) when:
 | `mainnet` | enabled |
 | `testnet` | disabled, so vouchers are only checked for signature and monotonicity. Pass `{ enabled: true }` to test the mainnet behaviour. |
 
+The mainnet default is new in this release: upgrading a mainnet provider turns
+the check on without any config change. Pass `channelStateCheck: { enabled: false }`
+to keep the old behaviour.
+
+**The check fails closed.** If the state read fails (RPC down, timeout, rate
+limit), the voucher is refused with 402 and the route does not run. On mainnet
+that means an RPC outage turns into a 402 on every paid request. By default
+`@stellar/mpp` uses its public pubnet RPC (`soroban-rpc.mainnet.stellar.gateway.fm`),
+so set `rpcUrl` to an RPC you run or pay for. The same URL is used for every
+close RouteDock broadcasts (DELETE and dispute closes); pass it to
+`reconcileAbandonedSessions` too.
+
 **RPC cost:** each check is one `getChannelState` call, which runs five Soroban
 RPC simulations, so by default every voucher costs five simulations against
 your RPC endpoint. Set `maxAgeMs` to reuse a recent read: while the cached
@@ -441,6 +453,7 @@ cached balance instead. A shorter window catches a refund dispute sooner.
 app.use('*', routedockHono({
   // ...
   network: 'mainnet',
+  rpcUrl: 'https://your-soroban-rpc.example.com',
   channelStateCheck: { enabled: true, maxAgeMs: 10_000 },
   onDisputeDetected: async (channelId, state) => {
     console.warn(`[dispute] ${channelId} closes at ledger ${state.closeEffectiveAtLedger}`)
@@ -448,7 +461,7 @@ app.use('*', routedockHono({
 }))
 ```
 
-The same two options are accepted by `routedock` (Express) and
+The same options are accepted by `routedock` (Express) and
 `routedockFastify`.
 
 When the check sees that the payer has called `close_start` (a refund dispute),
@@ -456,6 +469,12 @@ RouteDock logs it through `logger`, calls `onDisputeDetected` if you set it,
 and closes the channel straight away with the highest verified voucher. If that
 close fails, the session is passed to `onOrphaned` with reason `'dispute'` so
 the reconciler can settle it before the refund waiting period ends.
+
+This happens once per channel. Later vouchers on the same channel still see
+`close_start`, but RouteDock does not log it again, call `onDisputeDetected`
+again, rebroadcast the close, or re-flag the session. With a shared Hono
+`sessionStore` the claim is kept under `routedock:session:dispute:<channel>`,
+so a recreated isolate doesn't respond again either.
 
 After any close RouteDock performs (a DELETE close, a dispute close, or the
 reconciler when given `store`), it writes `stellar:channel:closed:<channel>`

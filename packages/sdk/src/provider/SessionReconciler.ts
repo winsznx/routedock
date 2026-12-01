@@ -30,6 +30,7 @@ type ChannelCloseFn = (args: {
   signature: Uint8Array
   feePayer: { envelopeSigner: Keypair }
   network: 'stellar:testnet' | 'stellar:pubnet'
+  rpcUrl?: string
 }) => Promise<string>
 
 export interface SessionReconcilerOptions {
@@ -47,6 +48,11 @@ export interface SessionReconcilerOptions {
    * the provider rejects any later voucher on that channel.
    */
   store?: { put(key: string, value: unknown): Promise<unknown> }
+  /**
+   * Soroban RPC URL for the close broadcasts. Defaults to `@stellar/mpp`'s
+   * public endpoint for the network. Use the same `rpcUrl` as the provider.
+   */
+  rpcUrl?: string
   /** Log sink for store write failures. Defaults to a console-backed logger. */
   logger?: RouteDockLogger
 }
@@ -147,6 +153,7 @@ export async function reconcileAbandonedSessions(
           signature: closeSig,
           feePayer: channelAuthorizer(payeeKeypair),
           network: networkId as 'stellar:testnet' | 'stellar:pubnet',
+          ...(opts.rpcUrl ? { rpcUrl: opts.rpcUrl } : {}),
         })
 
         if (opts.store) {

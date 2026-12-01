@@ -449,3 +449,26 @@ test('reconcileAbandonedSessions still records the recovery when the channel sto
   assert.equal(stats.recoveredCount, 1)
   assert.equal(store[0]?.status, 'closed')
 })
+
+test('reconcileAbandonedSessions passes rpcUrl to the close', async () => {
+  // #given a closing session and a reconciler pointed at its own Soroban RPC
+  const payeeKeypair = Keypair.random()
+  const { supabase } = makeSupabaseMock([closingSession(payeeKeypair)])
+  const rpcUrls: Array<string | undefined> = []
+
+  // #when the reconciler closes the channel
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    rpcUrl: 'https://rpc.example.test/soroban',
+    channelClose: async ({ rpcUrl }) => {
+      rpcUrls.push(rpcUrl)
+      return 'recovered-tx-hash'
+    },
+  })
+
+  // #then the close went to that RPC
+  assert.equal(stats.recoveredCount, 1)
+  assert.deepEqual(rpcUrls, ['https://rpc.example.test/soroban'])
+})
