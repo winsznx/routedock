@@ -10,6 +10,8 @@ on:
 jobs:
   migrations:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     services:
       postgres:
         image: postgres:15
@@ -30,15 +32,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Install PostgreSQL client
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: Apply migrations and seed
         run: bash scripts/check-migrations.sh
       - name: Show publication tables
         run: psql "$DATABASE_URL" -c "select tablename from pg_publication_tables where pubname='supabase_realtime' order by tablename;"
       - name: Re-apply migrations added by this change
         env:
-          MIGRATION_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.event.repository.default_branch }}
+          MIGRATION_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.event.repository.default_branch }}
         run: bash scripts/check-migrations.sh --reapply-new "$MIGRATION_BASE_SHA"
 
   contract-tests:

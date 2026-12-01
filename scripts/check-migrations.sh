@@ -87,12 +87,17 @@ reapply_new() {
   if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
     base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
   fi
+  git rev-parse --verify "$base^{commit}" >/dev/null
 
-  local migration relative
+  local diff_output migration relative
+  diff_output="$(git diff --name-only --diff-filter=A "$base" HEAD -- supabase/migrations)"
+
   local added=()
   while IFS= read -r relative; do
-    [[ -n "$relative" ]] && added+=("$ROOT/$relative")
-  done < <(git diff --name-only --diff-filter=A "$base" HEAD -- supabase/migrations)
+    if [[ -n "$relative" ]]; then
+      added+=("$ROOT/$relative")
+    fi
+  done <<< "$diff_output"
 
   bootstrap_supabase
   if (( ${#added[@]} == 0 )); then
