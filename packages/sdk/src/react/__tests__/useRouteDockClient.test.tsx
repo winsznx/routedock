@@ -8,10 +8,39 @@ import { Keypair } from '@stellar/stellar-sdk'
 import { useRouteDockClient } from '../useRouteDockClient.js'
 import { RouteDockClient, type RouteDockClientConfig, type VaultConfig } from '../../client/RouteDockClient.js'
 import { signManifest } from '../../manifest/sign.js'
-import { RouteDockSignatureError } from '../../errors.js'
+import { RouteDockPolicyRejectError, RouteDockSignatureError } from '../../errors.js'
+import { InMemorySpendStore } from '../../store/SpendStore.js'
 import type { RouteDockManifest } from '../../types.js'
 
 const wallet = Keypair.random().secret()
+
+function makeSignedManifest(signer: Keypair, amount = '0.001'): RouteDockManifest {
+  return signManifest(
+    {
+      routedock: '1.0',
+      name: 'Test Provider',
+      description: 'Manifest used by useRouteDockClient tests',
+      modes: ['x402'],
+      network: 'testnet',
+      asset: 'USDC',
+      asset_contract: 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA',
+      payee: signer.publicKey(),
+      pricing: { x402: { amount, per: 'request', facilitator: 'https://facilitator.example' } },
+      endpoints: { price: { method: 'GET', path: '/price' } },
+      tags: ['test'],
+    },
+    signer.secret(),
+  )
+}
+
+function stubTrustlineCache(secret: string): void {
+  const pubkey = Keypair.fromSecret(secret).publicKey()
+  const cacheKey = `testnet:${pubkey}:USDC`
+  ;(RouteDockClient as unknown as { _trustlineCache: Map<string, { exists: true; expiresAt: number }> })._trustlineCache.set(
+    cacheKey,
+    { exists: true, expiresAt: Date.now() + 300_000 },
+  )
+}
 
 function renderWith(initial: RouteDockClientConfig) {
   return renderHook(({ config }: { config: RouteDockClientConfig }) => useRouteDockClient(config), {
@@ -111,37 +140,65 @@ describe('useRouteDockClient', () => {
     assert.equal(result.current, second)
   })
 
-  it('rebuilds when spendCap.endpointCaps is added or changed', () => {
-    const { result, rerender } = renderWith({
-      ...baseConfig(),
-      spendCap: { daily: '1.00', asset: 'USDC' },
-    })
-    const first = result.current
+  it('rebuilds when spendCap.endpointCaps is added or changed', async () => {
+    const signer = Keypair.random()
+    const signed = makeSignedManifest(signer, '0.25')
+    const origin = `https://cap-${signer.publicKey().slice(0, 8).toLowerCase()}.example`
+    const spendStore = new InMemorySpendStore({ warn: false })
+    stubTrustlineCache(wallet)
+    const fetchMock = mock.method(
+      globalThis,
+      'fetch',
+      async () =>
+        new Response(JSON.stringify(signed), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    )
 
-    rerender({
-      config: {
+    try {
+      const { result, rerender } = renderWith({
         ...baseConfig(),
-        spendCap: {
-          daily: '1.00',
-          asset: 'USDC',
-          endpointCaps: { 'https://api.example.com': '0.10' },
-        },
-      },
-    })
-    assert.notEqual(result.current, first)
+        spendStore,
+        spendCap: { daily: '1.00', asset: 'USDC' },
+      })
+      const first = result.current
 
-    const capped = result.current
-    rerender({
-      config: {
-        ...baseConfig(),
-        spendCap: {
-          daily: '1.00',
-          asset: 'USDC',
-          endpointCaps: { 'https://api.example.com': '0.20' },
+      rerender({
+        config: {
+          ...baseConfig(),
+          spendStore,
+          spendCap: {
+            daily: '1.00',
+            asset: 'USDC',
+            endpointCaps: { [origin]: '0.10' },
+          },
         },
-      },
-    })
-    assert.notEqual(result.current, capped)
+      })
+      assert.notEqual(result.current, first)
+
+      const capped = result.current
+      rerender({
+        config: {
+          ...baseConfig(),
+          spendStore,
+          spendCap: {
+            daily: '1.00',
+            asset: 'USDC',
+            endpointCaps: { [origin]: '0.20' },
+          },
+        },
+      })
+      assert.notEqual(result.current, capped)
+
+      await assert.rejects(
+        result.current.pay(`${origin}/price`),
+        (err: unknown) =>
+          err instanceof RouteDockPolicyRejectError && err.reason === 'local_endpoint_cap_exceeded',
+      )
+    } finally {
+      fetchMock.mock.restore()
+    }
   })
 
   it('rebuilds when commitmentSecret changes', () => {
@@ -241,21 +298,8 @@ describe('useRouteDockClient', () => {
 
   it('rebuilds when expectedPayee changes and enforces the new trust anchor', async () => {
     const signer = Keypair.random()
-    const manifest: RouteDockManifest = {
-      routedock: '1.0',
-      name: 'Anchor Provider',
-      description: 'Manifest used to verify expectedPayee enforcement',
-      modes: ['x402'],
-      network: 'testnet',
-      asset: 'USDC',
-      asset_contract: 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA',
-      payee: signer.publicKey(),
-      pricing: { x402: { amount: '0.001', per: 'request', facilitator: 'https://facilitator.example' } },
-      endpoints: { price: { method: 'GET', path: '/price' } },
-      tags: ['test'],
-    }
-    const signed = signManifest(manifest, signer.secret())
-    const origin = `https://anchor-${signer.publicKey().slice(0, 8)}.example`
+    const signed = makeSignedManifest(signer, '0.001')
+    const origin = `https://anchor-${signer.publicKey().slice(0, 8).toLowerCase()}.example`
     const fetchMock = mock.method(
       globalThis,
       'fetch',
@@ -303,5 +347,77 @@ describe('useRouteDockClient', () => {
     })
 
     assert.notEqual(result.current, first)
+  })
+
+  it('handles agent-vault config changes (vaultContract by value, agentSecret by value or Keypair identity)', () => {
+    const contractA = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA'
+    const contractB = 'CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUCAH'
+    const secretA = Keypair.random().secret()
+    const secretB = Keypair.random().secret()
+
+    // String agentSecret: structurally equal object keeps instance; changing fields rebuilds
+    const { result, rerender } = renderWith({
+      ...baseConfig(),
+      vault: { mode: 'agent-vault', vaultContract: contractA, agentSecret: secretA },
+    })
+    const initial = result.current
+
+    rerender({
+      config: {
+        ...baseConfig(),
+        vault: { mode: 'agent-vault', vaultContract: contractA, agentSecret: secretA },
+      },
+    })
+    assert.equal(result.current, initial)
+
+    rerender({
+      config: {
+        ...baseConfig(),
+        vault: { mode: 'agent-vault', vaultContract: contractB, agentSecret: secretA },
+      },
+    })
+    const afterContract = result.current
+    assert.notEqual(afterContract, initial)
+
+    rerender({
+      config: {
+        ...baseConfig(),
+        vault: { mode: 'agent-vault', vaultContract: contractB, agentSecret: secretB },
+      },
+    })
+    const afterSecretString = result.current
+    assert.notEqual(afterSecretString, afterContract)
+
+    // Keypair agentSecret: keyed by identity
+    const kpA = Keypair.fromSecret(secretA)
+    const kpASameSecretDifferentInstance = Keypair.fromSecret(secretA)
+    rerender({
+      config: {
+        ...baseConfig(),
+        vault: { mode: 'agent-vault', vaultContract: contractB, agentSecret: kpA },
+      },
+    })
+    const withKeypair = result.current
+    assert.notEqual(withKeypair, afterSecretString)
+
+    rerender({
+      config: {
+        ...baseConfig(),
+        vault: { mode: 'agent-vault', vaultContract: contractB, agentSecret: kpA },
+      },
+    })
+    assert.equal(result.current, withKeypair)
+
+    rerender({
+      config: {
+        ...baseConfig(),
+        vault: {
+          mode: 'agent-vault',
+          vaultContract: contractB,
+          agentSecret: kpASameSecretDifferentInstance,
+        },
+      },
+    })
+    assert.notEqual(result.current, withKeypair)
   })
 })

@@ -10,9 +10,10 @@ import { RouteDockClient, type RouteDockClientConfig } from '../client/RouteDock
  * Scalar fields are compared by value, so rendering with a fresh but
  * structurally equal config object reuses the existing client.
  *
- * Function and store fields (`preSignHook`, `spendStore`, `logger`,
- * `retryPolicy.onRetry`, `retryPolicy.logger`) are keyed by identity: memoize
- * them in the caller or the client will be rebuilt on every render.
+ * Function, store, and Keypair fields (`preSignHook`, `spendStore`, `logger`,
+ * `retryPolicy.onRetry`, `retryPolicy.logger`, and `vault.agentSecret` when
+ * passed as a `Keypair`) are keyed by identity: memoize them in the caller or
+ * the client will be rebuilt on every render.
  *
  * The client runs in the browser, so the wallet secret is visible to anyone who
  * loads the page. Never source it from a public environment variable or use a
@@ -32,6 +33,8 @@ export function useRouteDockClient(config: RouteDockClientConfig): RouteDockClie
   const spendCapKey = serializeSpendCap(config.spendCap)
   const retryKey = serializeRetryPolicy(config.retryPolicy)
   const vaultKey = serializeVault(config.vault)
+  const agentSecret =
+    config.vault?.mode === 'agent-vault' ? config.vault.agentSecret : undefined
 
   const client = useMemo(
     () => new RouteDockClient(config),
@@ -50,6 +53,7 @@ export function useRouteDockClient(config: RouteDockClientConfig): RouteDockClie
       config.manifestTimeoutMs,
       config.expectedPayee,
       vaultKey,
+      agentSecret,
       config.retryPolicy?.onRetry,
       config.retryPolicy?.logger,
     ],
@@ -85,6 +89,9 @@ function serializeRetryPolicy(policy: RouteDockClientConfig['retryPolicy']): str
 
 function serializeVault(vault: RouteDockClientConfig['vault']): string {
   if (!vault) return ''
+  if (vault.mode === 'agent-vault') {
+    return JSON.stringify([vault.mode, vault.vaultContract])
+  }
   return JSON.stringify([
     vault.mode,
     vault.nulthAccount,

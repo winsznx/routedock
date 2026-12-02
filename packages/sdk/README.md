@@ -730,7 +730,7 @@ function ActivityFeed({ channelId }: { channelId: string }) {
 | `useSession(url, options?)` | `{ session, status, vouchers, cumulative, error, open, close, stream, refreshStats }` | `client` (with `commitmentSecret`) |
 | `useTxLog(filter?)` | `TxLogRow[]` (newest first) | `supabase` |
 
-For `useRouteDockClient`, scalar config (including `expectedPayee`, `spendCap.endpointCaps`, `retryPolicy` and `vault` values) is compared by value; `preSignHook`, `spendStore`, `logger`, `retryPolicy.onRetry` and `retryPolicy.logger` are keyed by identity, so memoize those in the caller to keep the client stable across renders.
+For `useRouteDockClient`, scalar config (including `expectedPayee`, `spendCap.endpointCaps`, `retryPolicy` and `vault` string/scalar values) is compared by value; `preSignHook`, `spendStore`, `logger`, `retryPolicy.onRetry`, `retryPolicy.logger` and `vault.agentSecret` (when passed as a `Keypair`) are keyed by identity, so memoize those in the caller to keep the client stable across renders.
 
 React is a peer dependency — install `react@^18` (or `^19`) in your app.
 
