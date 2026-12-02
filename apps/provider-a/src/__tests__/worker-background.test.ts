@@ -71,10 +71,31 @@ mock.module(resolveFromSdk('@x402/core/server'), {
 mock.module(resolveFromSdk('@x402/core/http'), {
   namedExports: {
     decodePaymentSignatureHeader: () => ({
-      authorization: { credentials: [{ publicKey: TEST_PAYEE_ADDRESS }] },
+      x402Version: 2,
+      accepted: {
+        scheme: 'exact',
+        network: 'stellar:testnet',
+        asset: TESTNET_USDC_CONTRACT,
+        amount: '1000',
+        payTo: TEST_PAYEE_ADDRESS,
+        maxTimeoutSeconds: 60,
+        extra: { areFeesSponsored: true },
+      },
+      payload: { transaction: 'AAAA' },
     }),
     encodePaymentRequiredHeader: (value: unknown) => `requirements:${JSON.stringify(value)}`,
     encodePaymentResponseHeader: (value: unknown) => `response:${JSON.stringify(value)}`,
+  },
+})
+
+const actualNetwork = await import('@routedock/routedock/network')
+mock.module('@routedock/routedock/network', {
+  namedExports: {
+    ...actualNetwork,
+    fetchXlmUsdcOrderBook: async () => ({
+      asks: [{ price: '0.1000000', amount: '100' }],
+      bids: [{ price: '0.0990000', amount: '100' }],
+    }),
   },
 })
 

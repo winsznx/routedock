@@ -117,24 +117,32 @@ type BackgroundContext = {
 function background(
   c: BackgroundContext | null,
   promise: Promise<unknown>,
-  opts: Pick<RouteDockHonoOptions, 'waitUntil'>,
+  opts: Pick<RouteDockHonoOptions, 'waitUntil' | 'logger'>,
 ): void {
+  const logger = resolveLogger(opts.logger)
   if (opts.waitUntil) {
     try {
       opts.waitUntil(promise)
       return
-    } catch {
-      void promise
+    } catch (err) {
+      logger('warn', '[routedockHono] waitUntil threw', { error: err })
     }
   }
+  let ctx: BackgroundContext['executionCtx']
   try {
-    const ctx = c?.executionCtx
-    if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx = c?.executionCtx
+  } catch {
+    // Hono throws when there is no ExecutionContext (e.g. Node/Bun without Workers).
+    void promise
+    return
+  }
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    try {
       ctx.waitUntil(promise)
       return
+    } catch (err) {
+      logger('warn', '[routedockHono] executionCtx.waitUntil threw', { error: err })
     }
-  } catch {
-    void promise
   }
   void promise
 }
@@ -543,13 +551,22 @@ interface SignalContext {
  * DELETE close see only the vouchers of whichever handler received it.
  */
 interface MppSessionHandlerState {
-  /** mppx server instance (channel method) used for voucher verification. */
-  mppx: unknown
+  /** Verify an mpp-session request and return its response plus any callback promises to register via background(). */
+  verify(
+    c: SignalContext & BackgroundContext & { req: { raw: globalThis.Request } },
+    options: { amount: string; description?: string },
+  ): Promise<{
+    result: {
+      status: number
+      challenge?: globalThis.Response
+      withReceipt?: (r: globalThis.Response) => globalThis.Response
+    }
+    callbacks: Promise<unknown>[]
+  }>
   /** Handle a DELETE channel-close request; returns the HTTP response. */
   handleDelete(c: DeleteContext & BackgroundContext): Promise<Response>
   /** Arm the connection-closed orphan guard (idempotent). */
   armAbortGuard(c: SignalContext & BackgroundContext): void
-  setContext(c: BackgroundContext | null): void
 }
 
 /** The last verified voucher: amount, its signature, and the payer it named. */
@@ -584,7 +601,19 @@ function createMppSessionHandlerState(
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let settledCleanly = false
   let abortListenerArmed = false
-  let requestContext: BackgroundContext | null = null
+  let activeVerifyCount = 0
+  let commitLock: Promise<void> = Promise.resolve()
+  let pendingCallbacks: Promise<unknown>[] = []
+  let pendingRelease: (() => void) | null = null
+
+  function acquireCommitLock(): Promise<() => void> {
+    const prev = commitLock
+    let release!: () => void
+    commitLock = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return prev.then(() => release)
+  }
 
   function clearIdleTimer(): void {
     if (idleTimer) {
@@ -658,7 +687,7 @@ function createMppSessionHandlerState(
   // Flag an open-but-unsettled session for the reconciler. Idempotent.
   async function flagOrphan(
     reason: 'connection-closed' | 'idle-timeout',
-    context: BackgroundContext | null = requestContext,
+    context: BackgroundContext | null = null,
   ): Promise<void> {
     await loadPersistedRecord()
     if (!sessionOpened || settledCleanly || orphanFlagged) return
@@ -703,64 +732,78 @@ function createMppSessionHandlerState(
   // to run inside the store's `put`, before the caller knew verification had
   // actually succeeded.
   async function commit(credential: ChannelVerifyCredential): Promise<void> {
-    await loadPersistedRecord()
-    const payload = credential.payload
-    if (typeof payload?.amount !== 'string' || typeof payload.signature !== 'string') return
-    let amount: bigint
+    const release = await acquireCommitLock()
+    let handedOff = false
     try {
-      amount = BigInt(payload.amount)
-    } catch {
-      return
-    }
-    // A late/duplicate commit can't roll the signature back to an earlier amount.
-    if (record && amount < record.amount) return
+      await loadPersistedRecord()
+      const payload = credential.payload
+      if (typeof payload?.amount !== 'string' || typeof payload.signature !== 'string') return
+      let amount: bigint
+      try {
+        amount = BigInt(payload.amount)
+      } catch {
+        return
+      }
+      // A late/duplicate commit can't roll the signature back to an earlier amount.
+      if (record && amount < record.amount) return
 
-    const payer = record?.payer ?? extractPayerAddress(credential.source)
-    record = { amount, signature: payload.signature, payer }
+      const payer = record?.payer ?? extractPayerAddress(credential.source)
+      record = { amount, signature: payload.signature, payer }
 
-    voucherCount++
-    settledCleanly = false
-    orphanFlagged = false
-    const context = requestContext
-    armIdleTimer(context)
+      voucherCount++
+      settledCleanly = false
+      orphanFlagged = false
+      if (activeVerifyCount === 0) {
+        armIdleTimer(null)
+      }
 
-    const wasOpened = sessionOpened
-    sessionOpened = true
+      const wasOpened = sessionOpened
+      sessionOpened = true
 
-    const channelId = sessionPricing.channelFactory
-    const voucherPayer = record.payer
-    const voucherAmount = record.amount
-    const voucherSignature = record.signature
-    const voucherIndex = voucherCount
+      const channelId = sessionPricing.channelFactory
+      const voucherPayer = record.payer
+      const voucherAmount = record.amount
+      const voucherSignature = record.signature
+      const voucherIndex = voucherCount
 
-    await innerStore.put(voucherRecordKey, {
-      amount: voucherAmount.toString(),
-      signature: voucherSignature,
-      payer: voucherPayer,
-      voucherCount,
-      sessionOpened: true,
-    })
+      await innerStore.put(voucherRecordKey, {
+        amount: voucherAmount.toString(),
+        signature: voucherSignature,
+        payer: voucherPayer,
+        voucherCount,
+        sessionOpened: true,
+      })
 
-    let openPromise: Promise<void> | undefined
-    if (!wasOpened && opts.onSessionOpen) {
-      openPromise = Promise.resolve()
-        .then(() => opts.onSessionOpen!(channelId, voucherPayer))
-        .catch((err) => {
-          logger('error', '[mpp-session] onSessionOpen callback error', { error: err })
-          opts.onCallbackError?.(err, 'onSessionOpen')
-        })
-      background(context, openPromise, opts)
-    }
+      const callbacks: Promise<unknown>[] = []
+      let openPromise: Promise<void> | undefined
+      if (!wasOpened && opts.onSessionOpen) {
+        openPromise = Promise.resolve()
+          .then(() => opts.onSessionOpen!(channelId, voucherPayer))
+          .catch((err) => {
+            logger('error', '[mpp-session] onSessionOpen callback error', { error: err })
+            opts.onCallbackError?.(err, 'onSessionOpen')
+          })
+        callbacks.push(openPromise)
+      }
 
-    if (opts.onVoucher) {
-      const humanAmount = (Number(voucherAmount) / 1e7).toFixed(7)
-      const voucherPromise = (openPromise ?? Promise.resolve())
-        .then(() => opts.onVoucher!(channelId, voucherIndex, humanAmount, voucherSignature))
-        .catch((err) => {
-          logger('error', '[mpp-session] onVoucher callback error', { error: err })
-          opts.onCallbackError?.(err, 'onVoucher')
-        })
-      background(context, voucherPromise, opts)
+      if (opts.onVoucher) {
+        const humanAmount = (Number(voucherAmount) / 1e7).toFixed(7)
+        const voucherPromise = (openPromise ?? Promise.resolve())
+          .then(() => opts.onVoucher!(channelId, voucherIndex, humanAmount, voucherSignature))
+          .catch((err) => {
+            logger('error', '[mpp-session] onVoucher callback error', { error: err })
+            opts.onCallbackError?.(err, 'onVoucher')
+          })
+        callbacks.push(voucherPromise)
+      }
+
+      if (activeVerifyCount > 0) {
+        pendingCallbacks = callbacks
+        pendingRelease = release
+        handedOff = true
+      }
+    } finally {
+      if (!handedOff) release()
     }
   }
 
@@ -784,7 +827,40 @@ function createMppSessionHandlerState(
   })
 
   return {
-    mppx,
+    async verify(
+      c: SignalContext & BackgroundContext & { req: { raw: globalThis.Request } },
+      options: { amount: string; description?: string },
+    ) {
+      activeVerifyCount++
+      try {
+        const result = await (
+          mppx as unknown as {
+            channel: (o: { amount: string; description?: string }) => (
+              r: globalThis.Request,
+            ) => Promise<{
+              status: number
+              challenge?: globalThis.Response
+              withReceipt?: (r: globalThis.Response) => globalThis.Response
+            }>
+          }
+        ).channel(options)(c.req.raw)
+
+        if (result.status === 402) {
+          return { result, callbacks: [] as Promise<unknown>[] }
+        }
+
+        const callbacks = pendingCallbacks
+        pendingCallbacks = []
+        const release = pendingRelease
+        pendingRelease = null
+        release?.()
+
+        armIdleTimer(c)
+        return { result, callbacks }
+      } finally {
+        activeVerifyCount--
+      }
+    },
 
     async handleDelete(c: DeleteContext & BackgroundContext): Promise<Response> {
       await loadPersistedRecord()
@@ -909,10 +985,6 @@ function createMppSessionHandlerState(
         )
       }
     },
-
-    setContext(c: BackgroundContext | null): void {
-      requestContext = c
-    },
   }
 }
 
@@ -930,29 +1002,13 @@ function createMppSessionHonoHandler(
         return await state.handleDelete(c as unknown as DeleteContext & BackgroundContext)
       }
 
-      const verifyRequest = () =>
-        (
-          state.mppx as unknown as {
-            channel: (o: { amount: string; description?: string }) => (
-              r: globalThis.Request,
-            ) => Promise<{
-              status: number
-              challenge?: globalThis.Response
-              withReceipt?: (r: globalThis.Response) => globalThis.Response
-            }>
-          }
-        ).channel({
+      const { result, callbacks } = await state.verify(
+        c as unknown as SignalContext & BackgroundContext & { req: { raw: globalThis.Request } },
+        {
           amount: sessionPricing.rate,
           description: opts.manifest.name,
-        })(c.req.raw)
-
-      state.setContext(c)
-      let result: Awaited<ReturnType<typeof verifyRequest>>
-      try {
-        result = await verifyRequest()
-      } finally {
-        state.setContext(null)
-      }
+        },
+      )
 
       if (result.status === 402) {
         const challenge = result.challenge!
@@ -961,7 +1017,11 @@ function createMppSessionHonoHandler(
         return new Response(await challenge.text(), { status: 402, headers })
       }
 
-      state.armAbortGuard(c as unknown as SignalContext)
+      for (const promise of callbacks) {
+        background(c, promise, opts)
+      }
+
+      state.armAbortGuard(c as unknown as SignalContext & BackgroundContext)
 
       // mpp-session-ws: the verified request is a WebSocket handshake, so hand
       // control to the app's upgrade route (it checks MPP_SESSION_WS_VERIFIED)
