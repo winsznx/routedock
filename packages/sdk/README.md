@@ -168,6 +168,28 @@ path to an absolute one (`store.filePath`), so `~/.routedock/spend.json` works
 even when it comes from a `.env` file. Prefer an absolute path in code, as above,
 so the location never depends on the working directory.
 
+### Recording payments refused by policy
+
+A payment the cap refuses never reaches the chain, so nothing on-chain shows it
+happened. Pass `onPolicyReject` to keep your own record of each one:
+
+```ts
+const client = new RouteDockClient({
+  wallet: Keypair.fromSecret(process.env.AGENT_SECRET),
+  network: 'mainnet',
+  spendCap: { daily: '1.00', asset: 'USDC' },
+  onPolicyReject: (event) => auditLog.write(event),
+})
+```
+
+It is called once for every `RouteDockPolicyRejectError`: from `pay()`, from
+`openSession()`, and for a voucher refused by the cap inside an open session.
+The event carries `reason`, `url`, `operation` (`pay`, `open-session` or
+`session-voucher`), `at`, and `mode`, `amount` and `asset` when they were known
+at that point. The handler cannot change the outcome: the payment still throws,
+a returned promise is not awaited, and a handler that throws or rejects is only
+logged as a warning.
+
 ### Agent vault (on-chain spend policies)
 
 Pay from an AgentVault contract account (`C...`) instead of a plain keypair, so the

@@ -136,6 +136,41 @@ function normalizeSpendCap(spendCap: SpendCap): SpendCap {
 
 export type VaultConfig = NulthVaultConfig | AgentVaultConfig
 
+/**
+ * One payment refused by policy, as passed to `onPolicyReject`.
+ *
+ * Covers every `RouteDockPolicyRejectError` thrown from `pay()`, from
+ * `openSession()`, and from the per-voucher cap check inside an open session:
+ * local daily and per-endpoint caps, `maxAmount`, the x402 `preSignHook`, and
+ * vault policy rejections mapped by the SDK.
+ */
+export interface PolicyRejectEvent {
+  /** `RouteDockPolicyRejectError.reason`, e.g. `local_daily_cap_exceeded`. */
+  reason: string
+  /** The URL passed to `pay()` or `openSession()`. */
+  url: string
+  /** A discrete payment, opening a session, or one voucher inside an open session. */
+  operation: 'pay' | 'open-session' | 'session-voucher'
+  /** Payment mode, when it was selected before the rejection. */
+  mode?: PaymentMode
+  /** Amount the refused payment would have spent (decimal string), when known. */
+  amount?: string
+  /** Asset of that amount, when known. */
+  asset?: string
+  /** ISO-8601 time of the rejection, from this process's clock. */
+  at: string
+}
+
+/**
+ * Receives each {@link PolicyRejectEvent}. It runs after the rejection and
+ * cannot change it: the payment still throws, a returned promise is not
+ * awaited, and a thrown or rejected handler is only logged.
+ */
+export type PolicyRejectHandler = (event: PolicyRejectEvent) => void | Promise<void>
+
+/** Fields of a {@link PolicyRejectEvent} known by the time a rejection is thrown. */
+type PolicyRejectContext = Partial<Pick<PolicyRejectEvent, 'mode' | 'amount' | 'asset'>>
+
 export interface RouteDockClientConfig {
   /** Stellar keypair or raw secret key (S...) — fee payer / fallback signer */
   wallet: Keypair | string
@@ -165,6 +200,13 @@ export interface RouteDockClientConfig {
   spendStore?: SpendStore
   /** Structured logger for SDK events. Defaults to no-op (silent). */
   logger?: RouteDockLogger
+  /**
+   * Optional callback for payments refused by policy. Rejections never reach
+   * the chain, so this is the only place an operator can keep a record of
+   * them (an audit log, a budget report). Called once per rejection; it cannot
+   * change the outcome. See {@link PolicyRejectHandler}.
+   */
+  onPolicyReject?: PolicyRejectHandler
   /**
    * Timeout in milliseconds for manifest fetches. A provider that accepts the TCP
    * connection but never sends a response body will be aborted after this delay.
@@ -231,6 +273,9 @@ export class RouteDockClient {
   private readonly manifestTimeoutMs: number | undefined
   private readonly expectedPayee: string | undefined
   private readonly vault: VaultConfig | undefined
+  private readonly onPolicyReject: PolicyRejectHandler | undefined
+  /** Rejections already reported, so a voucher rejection that also aborts openSession() fires once. */
+  private readonly _reportedRejects = new WeakSet<RouteDockPolicyRejectError>()
 
   /**
    * Durable backing store for the local daily spend accumulator (keyed by
@@ -272,6 +317,7 @@ export class RouteDockClient {
     this.logger = config.logger
     this.manifestTimeoutMs = config.manifestTimeoutMs
     this.expectedPayee = config.expectedPayee
+    this.onPolicyReject = config.onPolicyReject
 
     if (config.commitmentSecret) {
       _secrets.set(this, config.commitmentSecret)
@@ -458,14 +504,26 @@ export class RouteDockClient {
    * per-instance mutex to prevent spend-cap overrun.
    */
   async pay(url: string, options?: ModeSelectOptions): Promise<PaymentResult> {
+    const ctx: PolicyRejectContext = {}
+    try {
+      return await this._pay(url, options, ctx)
+    } catch (err) {
+      this._reportPolicyReject(err, { url, operation: 'pay', ...ctx })
+      throw err
+    }
+  }
+
+  private async _pay(url: string, options: ModeSelectOptions | undefined, ctx: PolicyRejectContext): Promise<PaymentResult> {
     const maxAmount = options?.maxAmount
     const baseUrl = new URL(url).origin
     const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, this.expectedPayee)
     const request = options?.request
     assertEndpointActive(manifest, url, this.logger, request?.method)
     const mode = selectMode(manifest, { ...options, endpoint: url, ...(this.logger && { logger: this.logger }) })
+    ctx.mode = mode
 
     const selectedAsset = selectAsset(manifest, mode, url).asset
+    ctx.asset = selectedAsset
 
     // Fail closed before any network call if the cap can't account for this asset.
     this._assertCapAsset(selectedAsset)
@@ -486,6 +544,7 @@ export class RouteDockClient {
       default:
         throw new RouteDockManifestError(`Unknown payment mode: ${mode as string}`)
     }
+    ctx.amount = amount
 
     if (maxAmount !== undefined) {
       let ceiling: bigint
@@ -651,11 +710,22 @@ export class RouteDockClient {
    * disable via `options.maxDurationMs`.
    */
   async openSession(url: string, options?: SessionOptions): Promise<SessionHandle> {
+    const ctx: PolicyRejectContext = {}
+    try {
+      return await this._openSession(url, options, ctx)
+    } catch (err) {
+      this._reportPolicyReject(err, { url, operation: 'open-session', ...ctx })
+      throw err
+    }
+  }
+
+  private async _openSession(url: string, options: SessionOptions | undefined, ctx: PolicyRejectContext): Promise<SessionHandle> {
     const baseUrl = new URL(url).origin
     const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, this.expectedPayee)
     assertEndpointActive(manifest, url, this.logger)
 
     const mode = options?.mode ?? 'mpp-session'
+    ctx.mode = mode
     if (!manifest.modes.includes(mode)) {
       throw new RouteDockManifestError(
         `Provider at ${baseUrl} does not support ${mode} mode`,
@@ -684,11 +754,40 @@ export class RouteDockClient {
     let onSpend: ((amount: string) => Promise<void>) | undefined
     if (this.spendCap) {
       const sessionAsset = selectAsset(manifest, mode, url).asset
+      ctx.asset = sessionAsset
       this._assertCapAsset(sessionAsset)
-      onSpend = (amount: string) => this._recordSessionSpend(amount, endpointKey, sessionAsset)
+      onSpend = async (amount: string) => {
+        try {
+          await this._recordSessionSpend(amount, endpointKey, sessionAsset)
+        } catch (err) {
+          this._reportPolicyReject(err, { url, operation: 'session-voucher', mode, amount, asset: sessionAsset })
+          throw err
+        }
+      }
     }
 
     return this.session.openSession(url, manifest, secret, options, onSpend)
+  }
+
+  /**
+   * Pass a policy rejection to `onPolicyReject`, once. Anything else (network,
+   * manifest, provider errors) is ignored. The handler cannot affect the
+   * payment: its promise is not awaited and its failures are only logged.
+   */
+  private _reportPolicyReject(err: unknown, ctx: Omit<PolicyRejectEvent, 'reason' | 'at'>): void {
+    if (!this.onPolicyReject || !(err instanceof RouteDockPolicyRejectError)) return
+    if (this._reportedRejects.has(err)) return
+    this._reportedRejects.add(err)
+
+    const event: PolicyRejectEvent = { reason: err.reason, ...ctx, at: new Date().toISOString() }
+    const logFailure = (error: unknown) =>
+      this.logger?.('warn', '[RouteDock] onPolicyReject handler failed', { error })
+    try {
+      const pending = this.onPolicyReject(event)
+      if (pending && typeof pending.then === 'function') pending.then(undefined, logFailure)
+    } catch (error) {
+      logFailure(error)
+    }
   }
 
   /**
