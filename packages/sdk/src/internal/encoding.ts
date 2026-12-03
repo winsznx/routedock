@@ -71,12 +71,17 @@ export function base64ToUtf8(b64: string): string {
 
 /**
  * Decode a hex string to a `Uint8Array`. Accepts an optional `0x` prefix.
- * Mirrors `Buffer.from(hex, 'hex')` but returns a plain `Uint8Array`.
+ * Mirrors `Buffer.from(hex, 'hex')` for valid input but returns a plain
+ * `Uint8Array`. Throws on a character outside `[0-9a-fA-F]` instead of
+ * silently decoding it to a wrong byte.
  */
 export function hexToBytes(hex: string): Uint8Array {
   const clean = hex.startsWith('0x') ? hex.slice(2) : hex
   if (clean.length % 2 !== 0) {
     throw new Error('hexToBytes: hex string must have an even length')
+  }
+  if (!/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new Error('hexToBytes: hex string contains a non-hex character')
   }
   const bytes = new Uint8Array(clean.length / 2)
   for (let i = 0; i < bytes.length; i++) {
