@@ -268,6 +268,16 @@ describe('routedockHono x402 - payer attribution (#730)', () => {
     assert.equal(h.settled[0]?.[3], PAYER)
   })
 
+  it('passes the facilitator payer to onSettled (OZ settlePayment)', async () => {
+    settleResult = { success: true, transaction: 'TX_HASH_1', payer: PAYER }
+    const h = makeHarness({ network: 'mainnet', facilitatorApiKey: 'test-key' })
+    const res = await paidRequest(h.app)
+    assert.equal(res.status, 200)
+    await new Promise((r) => setImmediate(r))
+    assert.equal(h.settled.length, 1)
+    assert.equal(h.settled[0]?.[3], PAYER)
+  })
+
   it('reports null when the facilitator omits or mangles the payer', async () => {
     for (const payer of [undefined, 'not-a-key']) {
       settleResult = { success: true, transaction: 'TX_HASH_1', payer }
