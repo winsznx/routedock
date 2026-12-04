@@ -19,6 +19,7 @@ import {
 import type { Method } from 'mppx'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { hexToBytes } from '../internal/encoding.js'
+import { createChallengeRetention } from '../internal/challengeRetention.js'
 
 /** Store shape extended with optional atomic update operation. */
 export type ChannelStore = MppxStore.Store & {
@@ -104,8 +105,6 @@ export interface MppSessionHandlerOptions {
    */
   vaultSettlement?: VaultSettlementConfig
 }
-
-import { createChallengeRetention } from '../internal/challengeRetention.js'
 
 export function createMppSessionHandler(opts: MppSessionHandlerOptions): RequestHandler {
   const networkId = MPP_NETWORK[opts.network]

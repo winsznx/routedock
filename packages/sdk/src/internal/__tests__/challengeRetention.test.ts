@@ -4,6 +4,7 @@ import { Store } from 'mppx'
 import {
   createChallengeRetention,
   CHALLENGE_KEY_PREFIX,
+  MIN_CHALLENGE_RETENTION_MS,
 } from '../challengeRetention.js'
 
 describe('createChallengeRetention', () => {
@@ -35,16 +36,28 @@ describe('createChallengeRetention', () => {
     const errors: string[] = []
     const retention = createChallengeRetention({
       now: () => clock,
+      // Below the 5 min floor, so the window is clamped up to it.
       challengeRetentionMs: 1000,
       onError: (_e, k) => errors.push(k),
     })
     await retention.afterPut(`${CHALLENGE_KEY_PREFIX}a`, async () => {})
-    clock = 5000
+    clock = MIN_CHALLENGE_RETENTION_MS + 1
     await retention.afterPut(`${CHALLENGE_KEY_PREFIX}b`, async () => {
       throw new Error('boom')
     })
     assert.deepEqual(errors, [`${CHALLENGE_KEY_PREFIX}a`])
     assert.equal(retention.size(), 2)
+  })
+
+  it('clamps a retention window below the mppx challenge expiry', async () => {
+    let clock = 0
+    const retention = createChallengeRetention({ now: () => clock, challengeRetentionMs: 1000 })
+    await retention.afterPut(`${CHALLENGE_KEY_PREFIX}a`, async () => {})
+    // Just under 5 minutes: a 1s window would have pruned `a` already, but a
+    // window shorter than the challenge expiry would reopen replays.
+    clock = MIN_CHALLENGE_RETENTION_MS - 1
+    await retention.afterPut(`${CHALLENGE_KEY_PREFIX}b`, async () => {})
+    assert.equal(retention.size(), 2, 'a challenge inside the 5 minute expiry must not be pruned')
   })
 
   it('ignores non-challenge keys', async () => {

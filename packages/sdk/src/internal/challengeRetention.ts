@@ -12,6 +12,9 @@
 
 export const CHALLENGE_KEY_PREFIX = 'stellar:channel:challenge:'
 
+/** mppx challenge expiry: a shorter retention window would reopen replays. */
+export const MIN_CHALLENGE_RETENTION_MS = 5 * 60 * 1000
+
 /** mppx challenge expiry (5 min) plus a margin. */
 export const DEFAULT_CHALLENGE_RETENTION_MS = 10 * 60 * 1000
 
@@ -32,7 +35,12 @@ export interface ChallengeRetention {
 }
 
 export function createChallengeRetention(opts: ChallengeRetentionOptions = {}): ChallengeRetention {
-  const retentionMs = opts.challengeRetentionMs ?? DEFAULT_CHALLENGE_RETENTION_MS
+  // Clamp up: a window shorter than the mppx challenge expiry would delete keys
+  // while the challenge can still be replayed.
+  const retentionMs = Math.max(
+    opts.challengeRetentionMs ?? DEFAULT_CHALLENGE_RETENTION_MS,
+    MIN_CHALLENGE_RETENTION_MS,
+  )
   const now = opts.now ?? Date.now
   // Map preserves insertion order, which is also usedAt order.
   const index = new Map<string, number>()
