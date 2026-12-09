@@ -74,6 +74,40 @@
         {
           "contract_data": {
             "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+            "key": {
+              "symbol": "ltspend"
+            },
+            "durability": "persistent"
+          }
+        },
+        [
+          {
+            "last_modified_ledger_seq": 0,
+            "data": {
+              "contract_data": {
+                "ext": "v0",
+                "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
+                "key": {
+                  "symbol": "ltspend"
+                },
+                "durability": "persistent",
+                "val": {
+                  "i128": {
+                    "hi": 0,
+                    "lo": 0
+                  }
+                }
+              }
+            },
+            "ext": "v0"
+          },
+          2000000
+        ]
+      ],
+      [
+        {
+          "contract_data": {
+            "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
             "key": "ledger_key_contract_instance",
             "durability": "persistent"
           }
@@ -107,14 +141,6 @@
                         },
                         "val": {
                           "bytes": "6133ddce4f6e1db06cebf4c18025acde81eb7b06e015e54a7a2076dc3098cc35"
-                        }
-                      },
-                      {
-                        "key": {
-                          "symbol": "allwlist"
-                        },
-                        "val": {
-                          "map": []
                         }
                       },
                       {
@@ -157,17 +183,6 @@
                       },
                       {
                         "key": {
-                          "symbol": "ltspend"
-                        },
-                        "val": {
-                          "i128": {
-                            "hi": 0,
-                            "lo": 0
-                          }
-                        }
-                      },
-                      {
-                        "key": {
                           "symbol": "p_upg"
                         },
                         "val": {
@@ -179,6 +194,14 @@
                               "u32": 17280
                             }
                           ]
+                        }
+                      },
+                      {
+                        "key": {
+                          "symbol": "storv"
+                        },
+                        "val": {
+                          "bool": true
                         }
                       }
                     ]
