@@ -15,6 +15,7 @@ import { usdcToStroops } from '../internal/usdc.js'
 import { hexToBytes } from '../internal/encoding.js'
 import { channelAuthorizer, formatMppError } from './mppCompatibility.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
+import { channelClosedKey, channelClosedMarker } from './internal/channelStateCheck.js'
 
 type Network = 'testnet' | 'mainnet'
 
@@ -29,6 +30,7 @@ type ChannelCloseFn = (args: {
   signature: Uint8Array
   feePayer: { envelopeSigner: Keypair }
   network: 'stellar:testnet' | 'stellar:pubnet'
+  rpcUrl?: string
 }) => Promise<string>
 
 export interface SessionReconcilerOptions {
@@ -40,6 +42,19 @@ export interface SessionReconcilerOptions {
   channelClose?: ChannelCloseFn
   /** Failed close attempts before a row is moved to the terminal `failed` status. Default 5. */
   maxReconcileAttempts?: number
+  /**
+   * The provider's mpp-session channel store (the Hono `sessionStore`). When
+   * given, each successful close writes `stellar:channel:closed:<channel>` so
+   * the provider rejects any later voucher on that channel.
+   */
+  store?: { put(key: string, value: unknown): Promise<unknown> }
+  /**
+   * Soroban RPC URL for the close broadcasts. Defaults to `@stellar/mpp`'s
+   * public endpoint for the network. Use the same `rpcUrl` as the provider.
+   */
+  rpcUrl?: string
+  /** Log sink for store write failures. Defaults to a console-backed logger. */
+  logger?: RouteDockLogger
 }
 
 export interface ReconciliationStats {
@@ -138,7 +153,20 @@ export async function reconcileAbandonedSessions(
           signature: closeSig,
           feePayer: channelAuthorizer(payeeKeypair),
           network: networkId as 'stellar:testnet' | 'stellar:pubnet',
+          ...(opts.rpcUrl ? { rpcUrl: opts.rpcUrl } : {}),
         })
+
+        if (opts.store) {
+          try {
+            await opts.store.put(channelClosedKey(channelId), channelClosedMarker(closeTxHash, closeAmount))
+          } catch (err) {
+            resolveLogger(opts.logger)(
+              'error',
+              `[SessionReconciler] Failed to record channel close in the store: ${formatMppError(err)}`,
+              { channelId },
+            )
+          }
+        }
 
         // Mark session as recovered
         const totalPaid = (Number(closeAmount) / 1e7).toFixed(7)

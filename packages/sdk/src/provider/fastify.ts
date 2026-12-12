@@ -9,6 +9,8 @@ import { signManifest } from '../manifest/sign.js'
 import type { RouteDockManifest, PaymentMode } from '../types.js'
 import type { SeenTxStore } from './SeenTxStore.js'
 import type { OrphanedSessionInfo } from './MppSessionHandler.js'
+import type { ChannelState } from '@stellar/mpp/channel/server'
+import type { ChannelStateCheckOptions } from './internal/channelStateCheck.js'
 import type { RouteDockLogger } from '../internal/logger.js'
 import type { VaultSettlementConfig } from '../internal/vaultConfig.js'
 
@@ -45,6 +47,28 @@ export interface RouteDockFastifyOptions {
    * `AGENT_VAULT_CONTRACT_ID` env vars when unset.
    */
   vaultSettlement?: VaultSettlementConfig
+  /**
+   * On-chain channel state check for mpp-session vouchers. When enabled, a
+   * voucher above the channel balance, or one arriving after the channel's
+   * close-effective ledger, is rejected with 402 before the route runs.
+   * Defaults to enabled on `mainnet` and disabled on `testnet`. Each check is
+   * five Soroban RPC simulations; set `maxAgeMs` to reuse a recent read.
+   */
+  channelStateCheck?: ChannelStateCheckOptions
+  /**
+   * Soroban RPC URL for the mpp-session channel: the on-chain state check and
+   * every close RouteDock broadcasts (DELETE and dispute). Defaults to
+   * `@stellar/mpp`'s public endpoint for the network. The state check fails
+   * closed, so if this RPC is unreachable every paid voucher gets 402; point
+   * it at an RPC you run or trust on mainnet.
+   */
+  rpcUrl?: string
+  /**
+   * Called when the on-chain check sees `close_start` on the channel. The
+   * session is then closed with the highest verified voucher, or flagged
+   * orphaned with reason `dispute` if that close fails.
+   */
+  onDisputeDetected?: (channelId: string, state: ChannelState) => void | Promise<void>
 }
 
 // ---------------------------------------------------------------------------
@@ -275,6 +299,9 @@ export function routedockFastify(opts: RouteDockFastifyOptions): FastifyPluginAs
           ...(opts.idleTimeoutMs != null ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
           ...(opts.vaultSettlement ? { vaultSettlement: opts.vaultSettlement } : {}),
+          ...(opts.channelStateCheck ? { channelStateCheck: opts.channelStateCheck } : {}),
+          ...(opts.rpcUrl ? { rpcUrl: opts.rpcUrl } : {}),
+          ...(opts.onDisputeDetected ? { onDisputeDetected: opts.onDisputeDetected } : {}),
         }),
       )
     }
