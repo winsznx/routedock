@@ -29,6 +29,32 @@ export interface Env {
   PUBLIC_BASE_URL?: string
 }
 
+/**
+ * Row written to `tx_log` for a settled payment. Kept as a pure function so the
+ * payer attribution can be asserted without a live Stellar settlement
+ * (issue #730: the x402 payer must be recorded, not left null).
+ */
+export function toTxLogRow(input: {
+  txHash: string
+  amount: string
+  mode: string
+  payer?: string | null
+  network: Network
+  providerUrl: string
+  settledAt?: string
+}) {
+  return {
+    tx_type: input.mode === 'mpp-charge' ? 'mpp_charge' : 'x402_settle',
+    tx_hash: input.txHash,
+    amount: parseFloat(input.amount),
+    mode: input.mode,
+    network: input.network,
+    provider_url: input.providerUrl,
+    agent_address: input.payer ?? null,
+    metadata: { settled_at: input.settledAt ?? new Date().toISOString() },
+  }
+}
+
 function createApp(env: Env, ctx: ExecutionContext): Hono {
   const network = resolveNetwork(env.STELLAR_NETWORK)
 
@@ -90,16 +116,9 @@ function createApp(env: Env, ctx: ExecutionContext): Hono {
       onSettled: async (txHash, amount, mode, payer) => {
         console.log(`[settled] mode=${mode} txHash=${txHash} amount=${amount} payer=${payer ?? 'unknown'}`)
         if (!supabase) return
-        const { error } = await supabase.from('tx_log').insert({
-          tx_type: mode === 'mpp-charge' ? 'mpp_charge' : 'x402_settle',
-          tx_hash: txHash,
-          amount: parseFloat(amount),
-          mode,
-          network,
-          provider_url: providerUrl,
-          agent_address: payer,
-          metadata: { settled_at: new Date().toISOString() },
-        })
+        const { error } = await supabase.from('tx_log').insert(
+          toTxLogRow({ txHash, amount, mode, payer, network, providerUrl }),
+        )
         if (error) console.error('[supabase] tx_log insert failed:', error.message)
       },
     }),
