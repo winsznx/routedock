@@ -204,7 +204,7 @@ import { routedock } from '@routedock/routedock/provider'
 
 const app = express()
 
-app.use('/price', routedock({
+app.use(routedock({
   modes: ['x402', 'mpp-charge'],
   pricing: { x402: '0.001', 'mpp-charge': '0.0008' },
   asset: 'USDC',
@@ -217,14 +217,17 @@ app.use('/price', routedock({
     console.log(`settled: ${mode} ${amount} USDC — ${txHash}`)
   },
 }))
+app.get('/price', (_req, res) => res.json({ price: '42' }))
 ```
+
+Mount the middleware at the app root. Clients fetch `/.well-known/routedock.json` from the provider's origin, and the middleware only serves it when the request reaches it at that exact path. The Express middleware answers `/health` the same way. The Hono adapter has no `/health` route.
 
 ## Session Lifecycle Hooks
 
 For `mpp-session` mode, the middleware exposes three hooks that fire at each stage of the payment channel lifecycle:
 
 ```ts
-app.use('/stream', routedock({
+app.use(routedock({
   modes: ['mpp-session'],
   pricing: { 'mpp-session': { rate: '0.0001', channelContract: CHANNEL_CONTRACT } },
   asset: 'USDC',
@@ -260,6 +263,7 @@ app.use('/stream', routedock({
     }).eq('channel_id', channelId)
   },
 }))
+app.get('/stream', (_req, res) => res.json({ price: '42' }))
 ```
 
 | Hook | When it fires | On-chain? |
