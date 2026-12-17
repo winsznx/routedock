@@ -1,5 +1,4 @@
 # @routedock/routedock
-
 Unified payment execution layer for autonomous agents on Stellar. One SDK for x402, MPP charge, and MPP session — mode selected automatically from the provider's `routedock.json` manifest.
 
 ## Requirements
@@ -126,12 +125,14 @@ On Node you can use the file-backed store instead. It depends on `node:fs`, so i
 lives in a Node-only entry point and is **not** exported from `/client`:
 
 ```ts
+import os from 'node:os'
+import path from 'node:path'
 import { RouteDockClient } from '@routedock/routedock/client'
 import { FileSpendStore } from '@routedock/routedock/node' // Node only (node:fs)
 
 const client = new RouteDockClient({
   // ...
-  spendStore: new FileSpendStore('~/.routedock/spend.json'),
+  spendStore: new FileSpendStore(path.join(os.homedir(), '.routedock', 'spend.json')),
 })
 ```
 
@@ -140,7 +141,7 @@ read → check → write, but that only protects one `RouteDockClient`. If two
 processes can use the same store (the MCP server and the example agent both
 default to `~/.routedock/spend.json`), a plain `read()` / `write()` store can
 lose updates and let the cap be exceeded. A shared store must implement the
-optional atomic `update(fn)` method, which the client uses automatically.
+optional atomic `update(fn, scope)` method, which the client uses automatically.
 `FileSpendStore` implements it with an exclusive lock file
 (`<file>.lock`, stale locks from crashed processes are broken after 10 s):
 
@@ -149,9 +150,23 @@ const store: SpendStore = {
   read, write,
   // fn(prev) returns the next state, or undefined to leave it unchanged.
   // Make the read, fn and write atomic (a transaction, CAS loop, lock, ...).
-  async update(fn) { /* ... */ },
+  async update(fn, scope) { /* ... */ },
 }
 ```
+
+**The cap is per wallet, network and asset.** The client passes a scope
+(`${network}:${walletPublicKey}:${asset}`) to the store, and `FileSpendStore`
+keeps one daily accumulator per scope in the file. A testnet demo run therefore
+never counts against a mainnet budget, and two wallets sharing one file each get
+their own cap. A file written by an older version (one bare accumulator) is
+adopted by the first client that reads it, so today's total is kept. A custom
+`SpendStore` may ignore the optional `scope` argument, but then it pools every
+client that uses it into one cap.
+
+`FileSpendStore` expands a leading `~` to the home directory and resolves the
+path to an absolute one (`store.filePath`), so `~/.routedock/spend.json` works
+even when it comes from a `.env` file. Prefer an absolute path in code, as above,
+so the location never depends on the working directory.
 
 ### Agent vault (on-chain spend policies)
 
@@ -520,6 +535,69 @@ If the stored manifest digest already matches, `registerProvider` skips the
 write, and refreshes `last_seen_at` at most once per `touchIntervalMs`
 (default one hour).
 
+### On-chain registry
+
+Providers can also be listed on Stellar itself, so discovery keeps working when
+Supabase is down. A provider writes two data entries on its payee account:
+`routedock_endpoint` (the origin) and `routedock_tags` (a JSON array of
+strings). `registerOnChain` does it and refuses values a data entry cannot hold:
+
+```ts
+import { registerOnChain } from '@routedock/routedock'
+
+// Use the key that signs the manifest: the account becomes the registered payee.
+await registerOnChain({
+  secret: env.STELLAR_PAYEE_SECRET,
+  endpoint: 'https://api.example.com',
+  tags: ['price', 'dex'],
+  network: 'mainnet',
+})
+```
+
+> [!NOTE]
+> A Stellar data entry value is limited to **64 bytes**, so the endpoint URL
+> (and the encoded tags) must fit in 64 bytes. `registerOnChain` throws before
+> touching the network if they do not.
+
+### Discovering providers (`ProviderRegistry`)
+
+`ProviderRegistry` reads both sources and merges them by normalized origin:
+Supabase metadata wins for an origin both list, and on-chain accounts fill in
+the rest, so an on-chain provider is returned even when Supabase has rows.
+
+```ts
+import { ProviderRegistry } from '@routedock/routedock'
+
+const registry = new ProviderRegistry({
+  supabase, // optional
+  logger, // optional: receives Supabase errors instead of failing silently
+  limit: 100, // optional: Supabase rows read, ordered by registered_at
+  onChain: {
+    horizonUrl: 'https://horizon.stellar.org',
+    knownAccounts: ['G...'], // payee accounts that ran registerOnChain
+    // network: 'testnet' | 'mainnet' is required for any other Horizon URL
+    // (futurenet, standalone, localhost); only the two public hosts are inferred.
+  },
+})
+
+const providers = await registry.listProviders()
+// Optional: { includeUnverified: true } also returns self-registered rows
+// (flagged verified:false), { tags: ['price'] } filters inside the query.
+
+// Bind the payment itself to the registered payee, per call:
+const provider = providers[0]!
+await client.pay(`${provider.base_url}/price`, { expectedPayee: provider.payee })
+```
+
+By default only operator-verified Supabase rows are returned. Each record
+carries the registered `payee`. Pass it as the per-call `expectedPayee` of
+`estimateCost`, `pay` or `openSession` (it overrides the client-wide
+`expectedPayee`): the manifest that call fetches must be signed by that key, or
+`RouteDockSignatureError` is thrown before anything is paid or signed, even if
+the provider serves a different manifest to each request. The MCP server does
+this automatically (see its README). `fetchProviderManifest(record)` remains
+available for a standalone bound fetch.
+
 ### Serving `mpp-session-ws`
 
 `mpp-session-ws` upgrades the HTTP connection to a WebSocket after the
@@ -720,10 +798,12 @@ function ActivityFeed({ channelId }: { channelId: string }) {
 
 | Hook | Returns | Requires from `RouteDockProvider` |
 |---|---|---|
-| `useRouteDockClient(config)` | Memoized `RouteDockClient` | — (creator hook) |
+| `useRouteDockClient(config)` | Memoized `RouteDockClient`; rebuilt when any config field changes (scalars by value, functions/stores by identity) | — (creator hook) |
 | `usePay(url, options?)` | `{ pay, result, loading, error }` | `client` |
 | `useSession(url, options?)` | `{ session, status, vouchers, cumulative, error, open, close, stream, refreshStats }` | `client` (with `commitmentSecret`) |
 | `useTxLog(filter?)` | `TxLogRow[]` (newest first) | `supabase` |
+
+For `useRouteDockClient`, scalar config (including `expectedPayee`, `spendCap.endpointCaps`, `retryPolicy` and `vault` string/scalar values) is compared by value; `preSignHook`, `spendStore`, `logger`, `retryPolicy.onRetry`, `retryPolicy.logger` and `vault.agentSecret` (when passed as a `Keypair`) are keyed by identity, so memoize those in the caller to keep the client stable across renders.
 
 React is a peer dependency — install `react@^18` (or `^19`) in your app.
 

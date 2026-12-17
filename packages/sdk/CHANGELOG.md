@@ -1,5 +1,47 @@
 # @routedock/routedock
 
+## 0.7.0
+
+### Minor Changes
+
+- [#773](https://github.com/winsznx/routedock/pull/773) [`3b472ea`](https://github.com/winsznx/routedock/commit/3b472eae9092765d0e909d481b2d68bd6f4c0d0f) Thanks [@Yerimahjr](https://github.com/Yerimahjr)! - Wire `ProviderRegistry` into the MCP server and fix its correctness gaps ([#762](https://github.com/winsznx/routedock/issues/762)).
+
+  - `ProviderRegistry.listProviders()` queries Supabase and the on-chain registry and merges by normalized origin (Supabase metadata wins), instead of using on-chain only when Supabase is empty. Supabase rows are ordered by `registered_at` with a configurable `limit`, and query failures go to an optional `logger`.
+  - `deriveNetwork` / `onChain.network`: only the two public Horizon hosts are inferred; any other Horizon URL must pass `network` instead of silently becoming mainnet.
+  - On-chain tags keep only string entries. New `registerOnChain({ secret, endpoint, tags, network })` writes the data entries and refuses values over Stellar's 64-byte limit. `ProviderRecord` gains an optional `assets`.
+  - `listProviders({ includeUnverified, tags })`: by default only operator-verified Supabase rows are returned; `includeUnverified` also returns self-registered rows flagged `verified: false` (ordered verified first, then `last_seen_at`), and `tags` filters inside the Supabase query, before the row limit.
+  - `estimateCost`, `pay` and `openSession` accept a per-call `expectedPayee` that overrides the client-wide one ([#729](https://github.com/winsznx/routedock/issues/729)), so one agent can bind each provider to its own payee and the payment itself rejects a manifest signed by another key.
+  - MCP `list_providers` is backed by the registry (set `ROUTEDOCK_REGISTRY_ACCOUNTS`, with or without Supabase), keeps unverified providers in the listing (flagged `verified: false`) and returns each provider's `payee` and `source`.
+  - MCP `pay_for_data` and `open_session` pass the registered payee of a verified, registry-listed origin as the per-call `expectedPayee`, so a manifest signed by a different payee is rejected with `RouteDockSignatureError` before anything is paid or signed, even if the provider serves different manifests per request. Registry lookups are cached for 30 seconds.
+
+### Patch Changes
+
+- [#747](https://github.com/winsznx/routedock/pull/747) [`85d3ec5`](https://github.com/winsznx/routedock/commit/85d3ec583a3b7c3d38105cc4c65b5b2ead1d06d0) Thanks [@Olalolo22](https://github.com/Olalolo22)! - Bind manifest asset tickers to their derived Stellar Asset Contract (SAC) addresses across client payment, session, cost estimation, preflight, trustline, and challenge checks, and support optional `asset_issuer` on manifests and `AssetConfig` ([#711](https://github.com/winsznx/routedock/issues/711)).
+
+- [#759](https://github.com/winsznx/routedock/pull/759) [`4fcb828`](https://github.com/winsznx/routedock/commit/4fcb828a8a9e70319dbd2cd7dc083e0c511802b1) Thanks [@DevScoopee](https://github.com/DevScoopee)! - Key `useRouteDockClient` memoization on every `RouteDockClientConfig` field (`expectedPayee`, `spendCap.endpointCaps`, `spendStore`, `preSignHook`, `logger`, `manifestTimeoutMs`, `retryPolicy` scalars/callbacks, and both `nulth` and `agent-vault` `vault` configurations).
+
+## 0.6.0
+
+### Minor Changes
+
+- [#772](https://github.com/winsznx/routedock/pull/772) [`f52ee74`](https://github.com/winsznx/routedock/commit/f52ee743184fe9955dd3ba2dfa18de4e22d3e85e) Thanks [@Yerimahjr](https://github.com/Yerimahjr)! - Scope the local spend accumulator by network, wallet and asset, and expand `~` in `FileSpendStore` paths ([#763](https://github.com/winsznx/routedock/issues/763)).
+
+  - `RouteDockClient` now passes a scope (`${network}:${walletPublicKey}:${asset}`) to `SpendStore.read`/`write`/`update`. `FileSpendStore` stores one accumulator per scope (`{ version: 2, scopes }`), so clients on different networks or wallets can share one file without sharing a cap. `SpendStore` gains an optional `scope` argument, so custom stores keep compiling; a store that ignores it pools all clients into one cap.
+  - `FileSpendStore` validates every scope record, and a legacy single record, with the [#760](https://github.com/winsznx/routedock/issues/760) validators and throws `RouteDockPolicyRejectError('local_spend_state_invalid')` for a malformed one (negative or non-integer total, bad date) instead of resetting the cap. `getSpendStatus()` reads the client's scope.
+  - A pre-scope spend file is adopted by the first scope that reads it, so today's total is not lost, and a one-time info line is logged.
+  - `new FileSpendStore('~/…')` expands a leading `~` with `os.homedir()` and resolves to an absolute path, exposed as `filePath`. Previously the file landed in a directory literally named `~` under the working directory.
+  - Exports `spendScopeKey` and `resolveSpendFilePath`.
+
+### Patch Changes
+
+- [#740](https://github.com/winsznx/routedock/pull/740) [`0b7407c`](https://github.com/winsznx/routedock/commit/0b7407cc93ec166db29a4fe9deba7690656fde35) Thanks [@joydeelish](https://github.com/joydeelish)! - Check maxAmount against the payment manifest before reserving spend and against the unsigned x402 or MPP charge challenge before signing. Pass MCP max_amount directly to pay so provider repricing cannot bypass the per-call limit.
+
+## 0.5.1
+
+### Patch Changes
+
+- [#743](https://github.com/winsznx/routedock/pull/743) [`9f2f5b6`](https://github.com/winsznx/routedock/commit/9f2f5b63df00b1cfd66c201832783bb10875c511) Thanks [@TS-mfon](https://github.com/TS-mfon)! - Honor endpoint-scoped assets in client mode selection, cost estimates, preflight, and payment challenge validation.
+
 ## 0.5.0
 
 ### Minor Changes
