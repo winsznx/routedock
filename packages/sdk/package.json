@@ -163,8 +163,8 @@
     "test": "tsx --experimental-test-module-mocks --test $(find src -name '*.test.ts' -o -name '*.test.tsx' | sort)"
   },
   "dependencies": {
-    "@cfworker/json-schema": "^4.1.7",
-    "@noble/hashes": "^2.4.0",
+    "@cfworker/json-schema": "^4.1.8",
+    "@noble/hashes": "^2.5.0",
     "@routedock/nulth-sdk": "workspace:*",
     "@stellar/mpp": "^0.4.0",
     "@stellar/stellar-sdk": "^14.6.1",
@@ -203,14 +203,14 @@
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
     "express": "^5.3.0",
-    "fastify": "^5.12.8",
+    "fastify": "^5.12.9",
     "hono": "^4.13.23",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tsup": "^9.0.0",
-    "tsx": "^4.22.3",
+    "tsx": "^4.23.16",
     "typescript": "^5.4.5",
-    "viem": "^2.58.8"
+    "viem": "^2.58.13"
   },
   "engines": {
     "node": ">=22"
