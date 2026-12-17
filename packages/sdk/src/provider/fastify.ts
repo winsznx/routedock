@@ -45,6 +45,12 @@ export interface RouteDockFastifyOptions {
    * `AGENT_VAULT_CONTRACT_ID` env vars when unset.
    */
   vaultSettlement?: VaultSettlementConfig
+  /**
+   * How long `stellar:channel:challenge:*` replay-protection keys are kept in
+   * the mpp-session store before being deleted. Default 10 minutes; values
+   * below the 5 minute mppx challenge expiry are clamped up to it.
+   */
+  challengeRetentionMs?: number | undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -275,6 +281,9 @@ export function routedockFastify(opts: RouteDockFastifyOptions): FastifyPluginAs
           ...(opts.idleTimeoutMs != null ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
           ...(opts.vaultSettlement ? { vaultSettlement: opts.vaultSettlement } : {}),
+          ...(opts.challengeRetentionMs != null
+            ? { challengeRetentionMs: opts.challengeRetentionMs }
+            : {}),
         }),
       )
     }
