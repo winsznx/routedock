@@ -103,12 +103,48 @@ export interface RouteDockHonoOptions {
    */
   vaultSettlement?: VaultSettlementConfig
   /**
-   * Receives background promises (currently the vault settlement record) so
-   * the runtime keeps the request alive until they finish — pass
-   * `ctx.waitUntil` on Cloudflare Workers. Without it, settlement still runs
-   * but the runtime may evict the isolate before it completes.
+   * Receives background promises (settlement and billing callbacks) so the
+   * runtime keeps the request alive until they finish. On Workers this is
+   * picked up from the request's `executionCtx` automatically.
    */
   waitUntil?: (promise: Promise<unknown>) => void
+}
+
+type BackgroundContext = {
+  executionCtx?: { waitUntil?: (promise: Promise<unknown>) => void }
+}
+
+function background(
+  c: BackgroundContext | null,
+  promise: Promise<unknown>,
+  opts: Pick<RouteDockHonoOptions, 'waitUntil' | 'logger'>,
+): void {
+  const logger = resolveLogger(opts.logger)
+  if (opts.waitUntil) {
+    try {
+      opts.waitUntil(promise)
+      return
+    } catch (err) {
+      logger('warn', '[routedockHono] waitUntil threw', { error: err })
+    }
+  }
+  let ctx: BackgroundContext['executionCtx']
+  try {
+    ctx = c?.executionCtx
+  } catch {
+    // Hono throws when there is no ExecutionContext (e.g. Node/Bun without Workers).
+    void promise
+    return
+  }
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    try {
+      ctx.waitUntil(promise)
+      return
+    } catch (err) {
+      logger('warn', '[routedockHono] executionCtx.waitUntil threw', { error: err })
+    }
+  }
+  void promise
 }
 
 function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
@@ -295,10 +331,13 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
       }
 
       if (txHash && opts.onSettled) {
-        Promise.resolve().then(() => opts.onSettled!(txHash!, x402Price, 'x402', payerAddress)).catch(err => {
-          logger('error', '[x402] onSettled callback error', { error: err })
-          opts.onCallbackError?.(err, 'onSettled')
-        })
+        const settled = Promise.resolve()
+          .then(() => opts.onSettled!(txHash!, x402Price, 'x402', payerAddress))
+          .catch((err) => {
+            logger('error', '[x402] onSettled callback error', { error: err })
+            opts.onCallbackError?.(err, 'onSettled')
+          })
+        background(c, settled, opts)
       }
 
       await next()
@@ -459,10 +498,13 @@ function createMppChargeHonoHandler(opts: RouteDockHonoOptions): MiddlewareHandl
       }
 
       if (reference && opts.onSettled) {
-        Promise.resolve().then(() => opts.onSettled!(reference!, chargePrice, 'mpp-charge', payerAddress)).catch(err => {
-          logger('error', '[mpp-charge] onSettled callback error', { error: err })
-          opts.onCallbackError?.(err, 'onSettled')
-        })
+        const settled = Promise.resolve()
+          .then(() => opts.onSettled!(reference!, chargePrice, 'mpp-charge', payerAddress))
+          .catch((err) => {
+            logger('error', '[mpp-charge] onSettled callback error', { error: err })
+            opts.onCallbackError?.(err, 'onSettled')
+          })
+        background(c, settled, opts)
       }
 
       await next()
@@ -509,12 +551,22 @@ interface SignalContext {
  * DELETE close see only the vouchers of whichever handler received it.
  */
 interface MppSessionHandlerState {
-  /** mppx server instance (channel method) used for voucher verification. */
-  mppx: unknown
+  /** Verify an mpp-session request and return its response plus any callback promises to register via background(). */
+  verify(
+    c: SignalContext & BackgroundContext & { req: { raw: globalThis.Request } },
+    options: { amount: string; description?: string },
+  ): Promise<{
+    result: {
+      status: number
+      challenge?: globalThis.Response
+      withReceipt?: (r: globalThis.Response) => globalThis.Response
+    }
+    callbacks: Promise<unknown>[]
+  }>
   /** Handle a DELETE channel-close request; returns the HTTP response. */
-  handleDelete(c: DeleteContext): Promise<Response>
+  handleDelete(c: DeleteContext & BackgroundContext): Promise<Response>
   /** Arm the connection-closed orphan guard (idempotent). */
-  armAbortGuard(c: SignalContext): void
+  armAbortGuard(c: SignalContext & BackgroundContext): void
 }
 
 /** The last verified voucher: amount, its signature, and the payer it named. */
@@ -549,6 +601,19 @@ function createMppSessionHandlerState(
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let settledCleanly = false
   let abortListenerArmed = false
+  let activeVerifyCount = 0
+  let commitLock: Promise<void> = Promise.resolve()
+  let pendingCallbacks: Promise<unknown>[] = []
+  let pendingRelease: (() => void) | null = null
+
+  function acquireCommitLock(): Promise<() => void> {
+    const prev = commitLock
+    let release!: () => void
+    commitLock = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return prev.then(() => release)
+  }
 
   function clearIdleTimer(): void {
     if (idleTimer) {
@@ -557,11 +622,11 @@ function createMppSessionHandlerState(
     }
   }
 
-  function armIdleTimer(): void {
+  function armIdleTimer(context: BackgroundContext | null): void {
     if (!opts.idleTimeoutMs) return
     clearIdleTimer()
     idleTimer = setTimeout(() => {
-      void flagOrphan('idle-timeout')
+      void flagOrphan('idle-timeout', context)
     }, opts.idleTimeoutMs)
     // `unref` exists on Node's Timeout but not the Web `number` handle — call it
     // defensively so the timer never keeps a Node process alive.
@@ -620,7 +685,10 @@ function createMppSessionHandlerState(
   }
 
   // Flag an open-but-unsettled session for the reconciler. Idempotent.
-  async function flagOrphan(reason: 'connection-closed' | 'idle-timeout'): Promise<void> {
+  async function flagOrphan(
+    reason: 'connection-closed' | 'idle-timeout',
+    context: BackgroundContext | null = null,
+  ): Promise<void> {
     await loadPersistedRecord()
     if (!sessionOpened || settledCleanly || orphanFlagged) return
     orphanFlagged = true
@@ -629,16 +697,19 @@ function createMppSessionHandlerState(
 
     const cumulativeAmount = record ? (Number(record.amount) / 1e7).toFixed(7) : '0.0000000'
     if (opts.onOrphaned) {
-      try {
-        await opts.onOrphaned(sessionPricing.channelFactory, {
-          cumulativeAmount,
-          lastSignature: record?.signature ?? '',
-          voucherCount,
-          reason,
+      const orphaned = Promise.resolve()
+        .then(() =>
+          opts.onOrphaned!(sessionPricing.channelFactory, {
+            cumulativeAmount,
+            lastSignature: record?.signature ?? '',
+            voucherCount,
+            reason,
+          }),
+        )
+        .catch((err) => {
+          logger('error', '[mpp-session] onOrphaned handler failed', { error: err })
         })
-      } catch (err) {
-        logger('error', '[mpp-session] onOrphaned handler failed', { error: err })
-      }
+      background(context, orphaned, opts)
     }
   }
 
@@ -661,55 +732,78 @@ function createMppSessionHandlerState(
   // to run inside the store's `put`, before the caller knew verification had
   // actually succeeded.
   async function commit(credential: ChannelVerifyCredential): Promise<void> {
-    await loadPersistedRecord()
-    const payload = credential.payload
-    if (typeof payload?.amount !== 'string' || typeof payload.signature !== 'string') return
-    let amount: bigint
+    const release = await acquireCommitLock()
+    let handedOff = false
     try {
-      amount = BigInt(payload.amount)
-    } catch {
-      return
-    }
-    // A late/duplicate commit can't roll the signature back to an earlier amount.
-    if (record && amount < record.amount) return
+      await loadPersistedRecord()
+      const payload = credential.payload
+      if (typeof payload?.amount !== 'string' || typeof payload.signature !== 'string') return
+      let amount: bigint
+      try {
+        amount = BigInt(payload.amount)
+      } catch {
+        return
+      }
+      // A late/duplicate commit can't roll the signature back to an earlier amount.
+      if (record && amount < record.amount) return
 
-    const payer = record?.payer ?? extractPayerAddress(credential.source)
-    record = { amount, signature: payload.signature, payer }
+      const payer = record?.payer ?? extractPayerAddress(credential.source)
+      record = { amount, signature: payload.signature, payer }
 
-    voucherCount++
-    // Voucher activity — this session is alive again.
-    settledCleanly = false
-    orphanFlagged = false
-    armIdleTimer()
+      voucherCount++
+      settledCleanly = false
+      orphanFlagged = false
+      if (activeVerifyCount === 0) {
+        armIdleTimer(null)
+      }
 
-    const wasOpened = sessionOpened
-    sessionOpened = true
+      const wasOpened = sessionOpened
+      sessionOpened = true
 
-    await innerStore.put(voucherRecordKey, {
-      amount: record.amount.toString(),
-      signature: record.signature,
-      payer: record.payer,
-      voucherCount,
-      sessionOpened: true,
-    })
+      const channelId = sessionPricing.channelFactory
+      const voucherPayer = record.payer
+      const voucherAmount = record.amount
+      const voucherSignature = record.signature
+      const voucherIndex = voucherCount
 
-    if (!wasOpened) {
-      if (opts.onSessionOpen) {
-        Promise.resolve()
-          .then(() => opts.onSessionOpen!(sessionPricing.channelFactory, record!.payer))
+      await innerStore.put(voucherRecordKey, {
+        amount: voucherAmount.toString(),
+        signature: voucherSignature,
+        payer: voucherPayer,
+        voucherCount,
+        sessionOpened: true,
+      })
+
+      const callbacks: Promise<unknown>[] = []
+      let openPromise: Promise<void> | undefined
+      if (!wasOpened && opts.onSessionOpen) {
+        openPromise = Promise.resolve()
+          .then(() => opts.onSessionOpen!(channelId, voucherPayer))
           .catch((err) => {
             logger('error', '[mpp-session] onSessionOpen callback error', { error: err })
             opts.onCallbackError?.(err, 'onSessionOpen')
           })
+        callbacks.push(openPromise)
       }
-    }
 
-    if (opts.onVoucher) {
-      const humanAmount = (Number(record.amount) / 1e7).toFixed(7)
-      Promise.resolve().then(() => opts.onVoucher!(sessionPricing.channelFactory, voucherCount, humanAmount, record!.signature)).catch(err => {
-        logger('error', '[mpp-session] onVoucher callback error', { error: err })
-        opts.onCallbackError?.(err, 'onVoucher')
-      })
+      if (opts.onVoucher) {
+        const humanAmount = (Number(voucherAmount) / 1e7).toFixed(7)
+        const voucherPromise = (openPromise ?? Promise.resolve())
+          .then(() => opts.onVoucher!(channelId, voucherIndex, humanAmount, voucherSignature))
+          .catch((err) => {
+            logger('error', '[mpp-session] onVoucher callback error', { error: err })
+            opts.onCallbackError?.(err, 'onVoucher')
+          })
+        callbacks.push(voucherPromise)
+      }
+
+      if (activeVerifyCount > 0) {
+        pendingCallbacks = callbacks
+        pendingRelease = release
+        handedOff = true
+      }
+    } finally {
+      if (!handedOff) release()
     }
   }
 
@@ -733,9 +827,42 @@ function createMppSessionHandlerState(
   })
 
   return {
-    mppx,
+    async verify(
+      c: SignalContext & BackgroundContext & { req: { raw: globalThis.Request } },
+      options: { amount: string; description?: string },
+    ) {
+      activeVerifyCount++
+      try {
+        const result = await (
+          mppx as unknown as {
+            channel: (o: { amount: string; description?: string }) => (
+              r: globalThis.Request,
+            ) => Promise<{
+              status: number
+              challenge?: globalThis.Response
+              withReceipt?: (r: globalThis.Response) => globalThis.Response
+            }>
+          }
+        ).channel(options)(c.req.raw)
 
-    async handleDelete(c: DeleteContext): Promise<Response> {
+        if (result.status === 402) {
+          return { result, callbacks: [] as Promise<unknown>[] }
+        }
+
+        const callbacks = pendingCallbacks
+        pendingCallbacks = []
+        const release = pendingRelease
+        pendingRelease = null
+        release?.()
+
+        armIdleTimer(c)
+        return { result, callbacks }
+      } finally {
+        activeVerifyCount--
+      }
+    },
+
+    async handleDelete(c: DeleteContext & BackgroundContext): Promise<Response> {
       await loadPersistedRecord()
       let body: { amount?: string; signature?: string } | undefined
       try {
@@ -798,10 +925,13 @@ function createMppSessionHandlerState(
 
         if (opts.onSettled) {
           const totalPaid = (Number(closeAmount) / 1e7).toFixed(7)
-          Promise.resolve().then(() => opts.onSettled!(closeTxHash, totalPaid, reportMode, closePayer)).catch(err => {
-            logger('error', '[mpp-session] onSettled callback error', { error: err })
-            opts.onCallbackError?.(err, 'onSettled')
-          })
+          const settled = Promise.resolve()
+            .then(() => opts.onSettled!(closeTxHash, totalPaid, reportMode, closePayer))
+            .catch((err) => {
+              logger('error', '[mpp-session] onSettled callback error', { error: err })
+              opts.onCallbackError?.(err, 'onSettled')
+            })
+          background(c, settled, opts)
         }
 
         // Record session_settled on the agent vault. Fire-and-forget: it must
@@ -824,8 +954,7 @@ function createMppSessionHandlerState(
             },
             { logger, onCallbackError: opts.onCallbackError },
           )
-          if (opts.waitUntil) opts.waitUntil(settlement)
-          else void settlement
+          background(c, settlement, opts)
         }
 
         sessionOpened = false
@@ -841,7 +970,7 @@ function createMppSessionHandlerState(
       return c.json({ closeTxHash: null, message: 'no vouchers received' })
     },
 
-    armAbortGuard(c: SignalContext): void {
+    armAbortGuard(c: SignalContext & BackgroundContext): void {
       // Payment verified. The Workers/edge runtime exposes connection teardown
       // via the request's AbortSignal — use it (in place of Node's
       // `req.on('close')`) so a client crash mid-session flags the channel for
@@ -851,7 +980,7 @@ function createMppSessionHandlerState(
         abortListenerArmed = true
         signal.addEventListener(
           'abort',
-          () => { void flagOrphan('connection-closed') },
+          () => { void flagOrphan('connection-closed', c) },
           { once: true },
         )
       }
@@ -870,23 +999,16 @@ function createMppSessionHonoHandler(
     try {
       if (c.req.method === 'DELETE') {
         // `await` so a rejected close is caught below rather than escaping.
-        return await state.handleDelete(c as unknown as DeleteContext)
+        return await state.handleDelete(c as unknown as DeleteContext & BackgroundContext)
       }
 
-      const result = await (
-        state.mppx as unknown as {
-          channel: (o: { amount: string; description?: string }) => (
-            r: globalThis.Request,
-          ) => Promise<{
-            status: number
-            challenge?: globalThis.Response
-            withReceipt?: (r: globalThis.Response) => globalThis.Response
-          }>
-        }
-      ).channel({
-        amount: sessionPricing.rate,
-        description: opts.manifest.name,
-      })(c.req.raw)
+      const { result, callbacks } = await state.verify(
+        c as unknown as SignalContext & BackgroundContext & { req: { raw: globalThis.Request } },
+        {
+          amount: sessionPricing.rate,
+          description: opts.manifest.name,
+        },
+      )
 
       if (result.status === 402) {
         const challenge = result.challenge!
@@ -895,7 +1017,11 @@ function createMppSessionHonoHandler(
         return new Response(await challenge.text(), { status: 402, headers })
       }
 
-      state.armAbortGuard(c as unknown as SignalContext)
+      for (const promise of callbacks) {
+        background(c, promise, opts)
+      }
+
+      state.armAbortGuard(c as unknown as SignalContext & BackgroundContext)
 
       // mpp-session-ws: the verified request is a WebSocket handshake, so hand
       // control to the app's upgrade route (it checks MPP_SESSION_WS_VERIFIED)
