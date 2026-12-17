@@ -513,8 +513,13 @@ interface MppSessionHandlerState {
   mppx: unknown
   /** Handle a DELETE channel-close request; returns the HTTP response. */
   handleDelete(c: DeleteContext): Promise<Response>
-  /** Arm the connection-closed orphan guard (idempotent). */
-  armAbortGuard(c: SignalContext): void
+  /**
+   * Arm the connection-closed orphan guard for one verified request.
+   * Returns a disarm callback that detaches the listener once that request's
+   * response has finished normally so only in-flight requests can flag the
+   * session.
+   */
+  armAbortGuard(c: SignalContext): () => void
 }
 
 /** The last verified voucher: amount, its signature, and the payer it named. */
@@ -548,7 +553,6 @@ function createMppSessionHandlerState(
   let orphanFlagged = false
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let settledCleanly = false
-  let abortListenerArmed = false
 
   function clearIdleTimer(): void {
     if (idleTimer) {
@@ -624,7 +628,6 @@ function createMppSessionHandlerState(
     await loadPersistedRecord()
     if (!sessionOpened || settledCleanly || orphanFlagged) return
     orphanFlagged = true
-    abortListenerArmed = false
     clearIdleTimer()
 
     const cumulativeAmount = record ? (Number(record.amount) / 1e7).toFixed(7) : '0.0000000'
@@ -833,7 +836,6 @@ function createMppSessionHandlerState(
         orphanFlagged = false
         record = null
         await innerStore.delete(voucherRecordKey)
-        abortListenerArmed = false
 
         return c.json({ closeTxHash })
       }
@@ -841,22 +843,98 @@ function createMppSessionHandlerState(
       return c.json({ closeTxHash: null, message: 'no vouchers received' })
     },
 
-    armAbortGuard(c: SignalContext): void {
-      // Payment verified. The Workers/edge runtime exposes connection teardown
-      // via the request's AbortSignal — use it (in place of Node's
-      // `req.on('close')`) so a client crash mid-session flags the channel for
-      // the reconciler instead of leaking state.
+    armAbortGuard(c: SignalContext): () => void {
+      // Payment verified. mpp-session over HTTP is one request per voucher, so
+      // arm the abort listener per request and detach it once that request's
+      // response finishes normally. Only a disconnect while a response is still
+      // in flight may flag the session as orphaned.
       const signal = c.req.raw.signal
-      if (signal && !abortListenerArmed) {
-        abortListenerArmed = true
-        signal.addEventListener(
-          'abort',
-          () => { void flagOrphan('connection-closed') },
-          { once: true },
-        )
+      if (!signal) return () => {}
+
+      if (signal.aborted) {
+        void flagOrphan('connection-closed')
+        return () => {}
+      }
+
+      let armed = true
+      const onAbort = () => {
+        if (!armed) return
+        armed = false
+        void flagOrphan('connection-closed')
+      }
+
+      signal.addEventListener('abort', onAbort, { once: true })
+
+      return () => {
+        if (!armed) return
+        armed = false
+        signal.removeEventListener('abort', onAbort)
       }
     },
   }
+}
+
+/**
+ * Detaches a request's abort guard once its response has completed normally.
+ *
+ * For responses with a ReadableStream body (buffered JSON/text as well as
+ * chunked/SSE streams), wrapping the body keeps the guard armed while chunks
+ * are still in flight over the socket and removes the listener as soon as the
+ * stream finishes cleanly (mirroring `!res.writableFinished` in the Express and
+ * Fastify adapters). Empty responses (e.g. 204/304) disarm immediately, while
+ * 101 WebSocket upgrades leave the guard armed for the upgraded connection.
+ */
+function disarmAfterResponseCompletes(
+  c: { res: Response },
+  disarm: () => void,
+): void {
+  const res = c.res
+  if (res?.status === 101) {
+    return
+  }
+  if (
+    !res ||
+    !res.body ||
+    res.bodyUsed ||
+    res.body.locked ||
+    res.status === 204 ||
+    res.status === 205 ||
+    res.status === 304
+  ) {
+    disarm()
+    return
+  }
+
+  const reader = res.body.getReader()
+  const trackedBody = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          disarm()
+          controller.close()
+        } else {
+          controller.enqueue(value)
+        }
+      } catch (err) {
+        disarm()
+        controller.error(err)
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason)
+      } finally {
+        disarm()
+      }
+    },
+  })
+
+  c.res = new Response(trackedBody, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  })
 }
 
 function createMppSessionHonoHandler(
@@ -895,18 +973,29 @@ function createMppSessionHonoHandler(
         return new Response(await challenge.text(), { status: 402, headers })
       }
 
-      state.armAbortGuard(c as unknown as SignalContext)
+      const disarmAbortGuard = state.armAbortGuard(c as unknown as SignalContext)
+      let responseTracked = false
 
-      // mpp-session-ws: the verified request is a WebSocket handshake, so hand
-      // control to the app's upgrade route (it checks MPP_SESSION_WS_VERIFIED)
-      // instead of letting the data route answer with a 200 body.
-      if (config.mode === 'mpp-session-ws' && isWebSocketUpgradeRequest(c)) {
-        c.set(MPP_SESSION_WS_VERIFIED, true)
+      try {
+        // mpp-session-ws: the verified request is a WebSocket handshake, so hand
+        // control to the app's upgrade route (it checks MPP_SESSION_WS_VERIFIED)
+        // instead of letting the data route answer with a 200 body.
+        if (config.mode === 'mpp-session-ws' && isWebSocketUpgradeRequest(c)) {
+          c.set(MPP_SESSION_WS_VERIFIED, true)
+          await next()
+          disarmAfterResponseCompletes(c, disarmAbortGuard)
+          responseTracked = true
+          return
+        }
+
         await next()
-        return
+        disarmAfterResponseCompletes(c, disarmAbortGuard)
+        responseTracked = true
+      } finally {
+        if (!responseTracked) {
+          disarmAbortGuard()
+        }
       }
-
-      await next()
     } catch (err) {
       if (err instanceof RouteDockManifestError) {
         throw err
