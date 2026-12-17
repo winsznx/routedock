@@ -42,7 +42,7 @@
   "devDependencies": {
     "@types/node": "^20.0.0",
     "tsup": "^9.0.0",
-    "tsx": "^4.22.3",
+    "tsx": "^4.23.16",
     "typescript": "^5.4.5"
   },
   "engines": {
