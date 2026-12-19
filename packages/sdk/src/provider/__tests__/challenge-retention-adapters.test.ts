@@ -19,6 +19,8 @@ import { Hono } from 'hono'
 import express from 'express'
 import { createServer } from 'node:http'
 import { Keypair } from '@stellar/stellar-sdk'
+import { Challenge, Credential } from 'mppx'
+import type { Method } from 'mppx'
 import type { RouteDockManifest } from '../../types.js'
 import { CHALLENGE_KEY_PREFIX } from '../../internal/challengeRetention.js'
 
@@ -67,6 +69,51 @@ let verifierStore: MapStore | null = null
 /** Store handed to createMppSessionHandler on the Express path. */
 let lastMemoryStore: ReturnType<typeof mapStore> | null = null
 
+/**
+ * Replay protection the way mppx's channel verifier implements it: the first
+ * successful verify writes `stellar:channel:challenge:<id>`, and verifying the
+ * same challenge again finds that key and fails. Deleting the key while the
+ * challenge can still be replayed would accept the replay again — exactly what
+ * an over-eager retention window would do.
+ */
+function makeVerify(store: MapStore) {
+  return async ({ credential }: { credential: { challenge: { id: string } } }) => {
+    const key = `${CHALLENGE_KEY_PREFIX}${credential.challenge.id}`
+    if (await store.get(key)) throw new Error('Challenge already used')
+    await store.put(key, { usedAt: new Date(Date.now()).toISOString() })
+    return { status: 'success' }
+  }
+}
+
+/** A 402 carrying a real serialized mppx challenge. */
+function challengeResponse(): Response {
+  const challenge = Challenge.from({
+    id: 'mock-challenge',
+    realm: 'test-realm',
+    method: 'stellar',
+    intent: 'channel',
+    request: {},
+  })
+  return new Response('Payment Required', {
+    status: 402,
+    headers: { 'www-authenticate': Challenge.serialize(challenge) },
+  })
+}
+
+/** A genuine `Payment ...` header built with the real mppx Credential codec. */
+function buildCredentialHeader(challengeId: string, amount: string): string {
+  const challenge = Challenge.from({
+    id: challengeId,
+    realm: 'test-realm',
+    method: 'stellar',
+    intent: 'channel',
+    request: {},
+  })
+  return Credential.serialize(
+    Credential.from({ challenge, payload: { amount, signature: 'aa'.repeat(64) } }),
+  )
+}
+
 mock.module('@stellar/mpp/channel/server', {
   namedExports: {
     Store: {
@@ -82,20 +129,12 @@ mock.module('@stellar/mpp/channel/server', {
     stellar: Object.assign(
       (opts: { store: MapStore }) => {
         verifierStore = opts.store
-        return {
-          name: 'stellar',
-          intent: 'channel',
-          verify: async () => ({ status: 200 }),
-        }
+        return { name: 'stellar', intent: 'channel', verify: makeVerify(opts.store) }
       },
       {
         channel: (opts: { store: MapStore }) => {
           verifierStore = opts.store
-          return {
-            name: 'stellar',
-            intent: 'channel',
-            verify: async () => ({ status: 200 }),
-          }
+          return { name: 'stellar', intent: 'channel', verify: makeVerify(opts.store) }
         },
       },
     ),
@@ -107,17 +146,35 @@ mock.module('mppx/server', {
   namedExports: {
     ...actualMppxServer,
     Mppx: {
-      create: () => ({
-        // No credential presented: report the challenge, which is the 402 the
-        // handler turns into a response.
-        channel: () => async () => ({
-          status: 402,
-          challenge: new Response('payment required', {
-            status: 402,
-            headers: { 'payment-required': 'mock' },
-          }),
-        }),
-      }),
+      create: (config: { methods: Method.AnyServer[] }) => {
+        const channelMethod = config.methods[0]!
+        return {
+          channel:
+            (_opts: { amount: string; description?: string }) =>
+            async (request: globalThis.Request) => {
+              // No credential presented: report the challenge, which is the
+              // 402 the handler turns into a response.
+              const auth = request.headers.get('authorization')
+              if (!auth) return { status: 402, challenge: challengeResponse() }
+              let credential
+              try {
+                credential = Credential.deserialize(auth)
+              } catch {
+                return { status: 402, challenge: challengeResponse() }
+              }
+              try {
+                // Real deserialize, then straight into the wrapped channel
+                // method's verify, exactly as production code does.
+                await channelMethod.verify({ credential, request: {} } as Parameters<
+                  Method.AnyServer['verify']
+                >[0])
+                return { status: 200 }
+              } catch {
+                return { status: 402, challenge: challengeResponse() }
+              }
+            },
+        }
+      },
     },
   },
 })
@@ -255,29 +312,46 @@ describe('challenge retention through the adapters (#720)', () => {
     }
   })
 
-  it('a challenge replayed inside the window is still rejected: the key is retained and the endpoint still demands payment', async () => {
+  it('replays the same verified credential inside the window and gets 402, not a second 200', async () => {
     const inner = mapStore()
     const app = buildHonoApp(inner)
 
-    // First request issues a challenge (no payment header -> 402).
+    // A request with no credential is challenged.
     const first = await app.request('/price')
     assert.equal(first.status, 402, 'first request must be challenged')
 
-    const store = verifierStore!
-    await store.put(`${CHALLENGE_KEY_PREFIX}replayed`, { usedAt: new Date(Date.now()).toISOString() })
+    const header = buildCredentialHeader('challenge-A', '1000')
+    const paid = await app.request('/price', { headers: { authorization: header } })
+    const paidBody = await paid.clone().text()
+    assert.equal(paid.status, 200, `a verified credential must be served, got body: ${paidBody}`)
 
-    // Half the window later the key must still be present, so mppx can still
-    // see the challenge and reject a second use of it.
-    mock.timers.tick(Math.floor(RETENTION_MS / 2))
-    await store.put(`${CHALLENGE_KEY_PREFIX}fresh`, { usedAt: new Date(Date.now()).toISOString() })
+    const key = `${CHALLENGE_KEY_PREFIX}challenge-A`
+    assert.equal(inner.map.has(key), true, 'the verified challenge must be recorded in the store')
+
+    const replay = await app.request('/price', { headers: { authorization: header } })
+    const replayBody = await replay.clone().text()
     assert.equal(
-      inner.map.has(`${CHALLENGE_KEY_PREFIX}replayed`),
-      true,
-      'a challenge inside the window must stay recorded to keep replay rejection working',
+      replay.status,
+      402,
+      `replaying an already-verified credential inside the window must be rejected, got body: ${replayBody}`,
     )
 
-    const replay = await app.request('/price')
-    const replayBody = await replay.clone().text()
-    assert.equal(replay.status, 402, `a request without a verified voucher must still get 402, got body: ${replayBody}`)
+    // A second, different verified credential lands later inside the same
+    // window, so the prune pass runs while `challenge-A` is still replayable.
+    // A window that pruned in-window keys would make the replay below a 200.
+    mock.timers.tick(Math.floor(RETENTION_MS / 2))
+    const second = await app.request('/price', {
+      headers: { authorization: buildCredentialHeader('challenge-B', '2000') },
+    })
+    assert.equal(second.status, 200, 'a second distinct verified credential must be served')
+    assert.equal(inner.map.has(key), true, 'an in-window challenge key must survive another write')
+
+    const replayAgain = await app.request('/price', { headers: { authorization: header } })
+    const replayAgainBody = await replayAgain.clone().text()
+    assert.equal(
+      replayAgain.status,
+      402,
+      `a replay after another in-window write must still be rejected, got body: ${replayAgainBody}`,
+    )
   })
 })

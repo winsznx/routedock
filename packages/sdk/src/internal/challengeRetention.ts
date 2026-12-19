@@ -36,11 +36,14 @@ export interface ChallengeRetention {
 
 export function createChallengeRetention(opts: ChallengeRetentionOptions = {}): ChallengeRetention {
   // Clamp up: a window shorter than the mppx challenge expiry would delete keys
-  // while the challenge can still be replayed.
-  const retentionMs = Math.max(
-    opts.challengeRetentionMs ?? DEFAULT_CHALLENGE_RETENTION_MS,
-    MIN_CHALLENGE_RETENTION_MS,
-  )
+  // while the challenge can still be replayed. A non-finite value (e.g. NaN out
+  // of a parsed config) makes `Math.max` return NaN, and every comparison
+  // against NaN is false, so a NaN window would prune every key on the next
+  // write and reopen replays. Fall back to the default instead.
+  const requested = opts.challengeRetentionMs ?? DEFAULT_CHALLENGE_RETENTION_MS
+  const retentionMs = Number.isFinite(requested)
+    ? Math.max(requested, MIN_CHALLENGE_RETENTION_MS)
+    : DEFAULT_CHALLENGE_RETENTION_MS
   const now = opts.now ?? Date.now
   // Map preserves insertion order, which is also usedAt order.
   const index = new Map<string, number>()

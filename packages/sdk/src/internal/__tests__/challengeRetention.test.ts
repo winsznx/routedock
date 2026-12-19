@@ -60,6 +60,22 @@ describe('createChallengeRetention', () => {
     assert.equal(retention.size(), 2, 'a challenge inside the 5 minute expiry must not be pruned')
   })
 
+  it('falls back to the default window when the configured value is not finite', async () => {
+    for (const challengeRetentionMs of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      let clock = 0
+      const retention = createChallengeRetention({ now: () => clock, challengeRetentionMs })
+      await retention.afterPut(`${CHALLENGE_KEY_PREFIX}a`, async () => {})
+      // A NaN window compares false against everything and would prune `a` here.
+      clock = MIN_CHALLENGE_RETENTION_MS - 1
+      await retention.afterPut(`${CHALLENGE_KEY_PREFIX}b`, async () => {})
+      assert.equal(
+        retention.size(),
+        2,
+        `challengeRetentionMs=${challengeRetentionMs} must not prune inside the challenge expiry`,
+      )
+    }
+  })
+
   it('ignores non-challenge keys', async () => {
     const retention = createChallengeRetention()
     await retention.afterPut('routedock:session:voucher:C1', async () => {})
