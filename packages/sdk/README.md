@@ -11,6 +11,8 @@ Node.js **22 or newer**, matching the supported runtime of all RouteDock npm pac
 npm install @routedock/routedock
 ```
 
+> **Cloudflare Workers:** `@routedock/routedock` pins `@x402/core` and `@x402/stellar` to `2.9.0` so npm installs resolve a single `@stellar/stellar-sdk` (`^14.6.1`) copy. However, `@stellar/stellar-sdk` uses `axios`, and unpatched `axios >= 1.20.0` sets `cache: 'default'` in its `fetch` adapter (`lib/adapters/fetch.js`), which Cloudflare Workers rejects on Stellar RPC/Horizon calls. See [Cloudflare Workers `axios` workaround](#cloudflare-workers-axios-workaround) below if you deploy `@routedock/routedock/provider/hono` to Workers.
+
 ## Agent Usage
 
 ```ts
@@ -666,6 +668,58 @@ Anything that needs Node built-ins is kept out of those entries:
 
 Third-party dependencies are outside this guarantee: for example `mppx` imports
 `node:util`, so a Worker that uses it can still need `nodejs_compat`.
+
+### Cloudflare Workers `axios` workaround
+
+`@stellar/stellar-sdk@^14.6.1` uses `axios` (`^1.13.3`) for Soroban RPC and Horizon requests. Security-patched `axios >= 1.20.0` (including `1.22.0`) sets `cache: 'default'` in its `fetch` adapter (`DEFAULT_REQUEST_OPTIONS` in `lib/adapters/fetch.js` and `dist/browser/axios.cjs`), which the Cloudflare Workers runtime rejects with a `TypeError` on `new Request(...)`. Older `axios < 1.20.0` releases have known high/critical advisories, and pnpm patches inside this monorepo do not ship inside npm tarballs.
+
+Until upstream `axios` removes or guards `cache: 'default'` for non-browser `fetch` runtimes, apply one of the following in your Workers app:
+
+- **pnpm** (matches this repo's `patches/axios@1.20.0.patch`):
+
+  ```json
+  {
+    "pnpm": {
+      "overrides": {
+        "axios@>=1.0.0 <1.20.0": "^1.20.0"
+      },
+      "patchedDependencies": {
+        "axios@1.20.0": "patches/axios@1.20.0.patch"
+      }
+    }
+  }
+  ```
+
+- **npm** (`overrides` + `patch-package` removing `cache: 'default'` from `node_modules/axios/dist/browser/axios.cjs` and `lib/adapters/fetch.js`):
+
+  ```json
+  {
+    "overrides": {
+      "axios": "1.20.0"
+    },
+    "scripts": {
+      "postinstall": "patch-package"
+    }
+  }
+  ```
+
+- **Yarn (Berry)** (`resolutions` + `yarn patch axios@1.20.0`):
+
+  ```json
+  {
+    "resolutions": {
+      "axios@^1.13.3": "patch:axios@npm%3A1.20.0#./.yarn/patches/axios-npm-1.20.0.patch"
+    }
+  }
+  ```
+
+If Wrangler's `browser` condition splits `@stellar/stellar-sdk` (browser bundle) from `@stellar/stellar-sdk/rpc` (Node build), add the same `wrangler.jsonc` alias used by `apps/provider-a`:
+
+```jsonc
+"alias": {
+  "@stellar/stellar-sdk": "./node_modules/@stellar/stellar-sdk/lib/index.js"
+}
+```
 
 ## React Integration
 

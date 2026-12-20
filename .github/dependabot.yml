@@ -17,8 +17,8 @@ updates:
       # 0.x minors here are breaking and need a hand-written migration.
       - dependency-name: "mppx"
       - dependency-name: "@stellar/mpp"
-      # Pinned to 2.9.0 by the root override (#650); newer versions
-      # duplicate @stellar/stellar-sdk in the Workers bundles.
+      # Pinned to 2.9.0 in packages/sdk/package.json (#650, #808); newer versions
+      # pull @stellar/stellar-sdk >=16 and duplicate stellar-base in Workers bundles.
       - dependency-name: "@x402/*"
       # tsup's DTS build and typescript-eslint don't support TS 7 yet.
       - dependency-name: "typescript"

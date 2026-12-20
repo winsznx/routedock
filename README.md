@@ -146,6 +146,8 @@ Contracts deployed on testnet:
 npm install @routedock/routedock
 ```
 
+Deploying `@routedock/routedock/provider/hono` to Cloudflare Workers? See the [Cloudflare Workers `axios` workaround](packages/sdk/README.md#cloudflare-workers-axios-workaround) in the SDK README (`axios >= 1.20.0` sends `cache: 'default'` in its fetch adapter unless patched).
+
 ## Quickstart
 
 ```bash
