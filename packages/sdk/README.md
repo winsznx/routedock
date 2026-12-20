@@ -795,6 +795,8 @@ function ActivityFeed({ channelId }: { channelId: string }) {
 
 For `useRouteDockClient`, scalar config (including `expectedPayee`, `spendCap.endpointCaps`, `retryPolicy` and `vault` string/scalar values) is compared by value; `preSignHook`, `spendStore`, `logger`, `retryPolicy.onRetry`, `retryPolicy.logger` and `vault.agentSecret` (when passed as a `Keypair`) are keyed by identity, so memoize those in the caller to keep the client stable across renders.
 
+When `spendStore` is omitted, `useRouteDockClient` retains a default `InMemorySpendStore` per `(network, wallet)` across client rebuilds within the mounted hook, so changing `expectedPayee`, `logger`, or `endpointCaps` preserves today's accumulated spend. The default cap is still **in-memory per page load**: reloading the page or mounting a separate client tree resets it to zero, so inject a durable `spendStore` (or enforce limits on-chain with `AgentVault`) for anything stronger.
+
 React is a peer dependency — install `react@^18` (or `^19`) in your app.
 
 ---
