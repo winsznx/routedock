@@ -276,6 +276,13 @@ function ttlFromHeaders(headers: Headers, now: number): number {
 export type { RouteDockLogger, RouteDockLogLevel, RouteDockLogFields } from '../internal/logger.js'
 
 export interface ModeSelectOptions {
+  /**
+   * Per-call trust anchor: the payee (G...) this one call expects, overriding
+   * the client-wide `expectedPayee`. Lets one agent bind each provider to its
+   * own registered payee (issue #729) and makes the payment itself, not just a
+   * preliminary check, refuse a manifest signed by another key.
+   */
+  expectedPayee?: string
   /** Request URL or endpoint path used to filter modes by eligible assets. */
   endpoint?: string
   /** Force mpp-session if the provider supports it */
@@ -293,6 +300,14 @@ export interface ModeSelectOptions {
   optimize?: 'cost'
   /** Optional maximum acceptable per-request amount for cost-based selection. */
   budget_per_request?: string
+  /**
+   * Maximum amount for a discrete pay() call, as a decimal string with at
+   * most 7 decimal places. The manifest price is checked before spend is
+   * reserved, and the unsigned challenge amount is checked before signing.
+   * Throws RouteDockPolicyRejectError('max_amount_exceeded') when over the
+   * ceiling, or 'max_amount_invalid' when the ceiling is malformed.
+   */
+  maxAmount?: string
   /**
    * Override mode selection and use this specific mode.
    * Throws RouteDockNoSupportedModeError if the provider does not support it.

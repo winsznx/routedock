@@ -11,14 +11,21 @@ import {
   type AgentVaultConfig,
 } from './AgentVault.js'
 import { prepareNulthSigner, NulthPolicyError, type NulthVaultConfig } from './NulthVault.js'
-import type { PaymentResult, SessionHandle, SessionOptions, RouteDockManifest, PaymentMode, EstimateCostResult, PreflightResult, UrlPreflightResult, PreflightModeCost } from '../types.js'
+import type { PaymentResult, SessionHandle, SessionOptions, RouteDockManifest, PaymentMode, EstimateCostResult, PreflightResult, UrlPreflightResult, PreflightModeCost, AssetConfig } from '../types.js'
 import { RouteDockManifestError, RouteDockPaidResponseError, RouteDockPolicyRejectError, RouteDockTrustlineError } from '../errors.js'
 import type { RetryPolicy } from '../internal/retry.js'
 import { USDC_ISSUERS, usdcToStroops, stroopsToUsdc } from '../internal/usdc.js'
 import { HORIZON_URLS } from '../network.js'
 import { resolveLogger } from '../internal/logger.js'
-import { InMemorySpendStore, parseDailySpend, type DailySpend, type SpendStore } from '../store/SpendStore.js'
-import { getEligibleAssets, selectAsset } from '../internal/assetUtils.js'
+import {
+  InMemorySpendStore,
+  parseDailySpend,
+  spendScopeKey,
+  type DailySpend,
+  type SpendScope,
+  type SpendStore,
+} from '../store/SpendStore.js'
+import { expectedAssetContract, getEligibleAssets, selectAsset } from '../internal/assetUtils.js'
 
 // Commitment secrets are stored here instead of on the instance so they never
 // appear in JSON.stringify, structured-clone, or console.log object dumps.
@@ -247,7 +254,7 @@ export class RouteDockClient {
    * Pending spend reservations keyed by reserveId. Used by _rollbackSpend
    * to revert the accumulator when a payment fails after reservation.
    */
-  private _pendingReserves = new Map<string, { endpointKey: string; amountMicros: bigint }>()
+  private _pendingReserves = new Map<string, { endpointKey: string; amountMicros: bigint; scope: SpendScope }>()
 
   constructor(config: RouteDockClientConfig) {
     this.keypair =
@@ -287,7 +294,7 @@ export class RouteDockClient {
     options?: ModeSelectOptions,
   ): Promise<{ manifest: RouteDockManifest; mode: PaymentMode }> {
     const baseUrl = new URL(url).origin
-    const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, this.expectedPayee)
+    const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, options?.expectedPayee ?? this.expectedPayee)
     assertEndpointActive(manifest, url, this.logger, options?.request?.method)
     const mode = selectMode(manifest, { ...options, endpoint: url })
     return { manifest, mode }
@@ -334,10 +341,16 @@ export class RouteDockClient {
     if (typeof target === 'string') return this._preflightUrl(target)
     const manifest = target
     assertManifestValid(manifest)
-    const selectedAsset = mode
-      ? selectAsset(manifest, mode, endpoint).asset
-      : manifest.asset
-    await this._checkTrustline(manifest, selectedAsset)
+    const selected: AssetConfig = mode
+      ? selectAsset(manifest, mode, endpoint)
+      : {
+          asset: manifest.asset,
+          asset_contract: manifest.asset_contract,
+          ...(manifest.asset_issuer !== undefined ? { asset_issuer: manifest.asset_issuer } : {}),
+        }
+    this._assertAssetContract(manifest, selected)
+    const selectedAsset = selected.asset
+    await this._checkTrustline(manifest, selectedAsset, this._resolveAssetIssuer(manifest, selected))
     return {
       hasTrustline: true,
       asset: selectedAsset,
@@ -355,8 +368,11 @@ export class RouteDockClient {
     assertEndpointActive(manifest, url)
 
     const eligibleModes = manifest.modes.filter((mode) => getEligibleAssets(manifest, mode, url).length > 0)
+    const warned = new Set<string>()
     const costs: PreflightModeCost[] = eligibleModes.map((mode) => {
-      const asset = selectAsset(manifest, mode, url).asset
+      const selected = selectAsset(manifest, mode, url)
+      this._assertAssetContract(manifest, selected, warned)
+      const asset = selected.asset
       switch (mode) {
         case 'x402':
         case 'mpp-charge': {
@@ -402,8 +418,17 @@ export class RouteDockClient {
   private async _checkTrustline(
     manifest: RouteDockManifest,
     targetAsset: string = manifest.asset,
+    targetIssuer?: string,
   ): Promise<void> {
-    const cacheKey = `${this.network}:${this.keypair.publicKey()}:${targetAsset}`
+    const builtInIssuer = getAssetIssuer(targetAsset, this.network)
+    const customIssuer =
+      builtInIssuer || targetAsset === 'XLM'
+        ? ''
+        : (targetIssuer ?? (targetAsset === manifest.asset ? (manifest.asset_issuer ?? '') : ''))
+    const expectedIssuer = builtInIssuer || customIssuer
+    const cacheKey = customIssuer
+      ? `${this.network}:${this.keypair.publicKey()}:${targetAsset}:${customIssuer}`
+      : `${this.network}:${this.keypair.publicKey()}:${targetAsset}`
     const cached = RouteDockClient._trustlineCache.get(cacheKey)
     if (cached && Date.now() < cached.expiresAt) return
 
@@ -411,7 +436,6 @@ export class RouteDockClient {
     try {
       const account = await server.loadAccount(this.keypair.publicKey())
       const balances = account.balances as unknown[]
-      const expectedIssuer = getAssetIssuer(targetAsset, this.network)
       const hasTrustline = balances.some(
         (b) =>
           typeof b === 'object' &&
@@ -451,18 +475,22 @@ export class RouteDockClient {
    * per-instance mutex to prevent spend-cap overrun.
    */
   async pay(url: string, options?: ModeSelectOptions): Promise<PaymentResult> {
+    const maxAmount = options?.maxAmount
     const baseUrl = new URL(url).origin
-    const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, this.expectedPayee)
+    const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, options?.expectedPayee ?? this.expectedPayee)
     const request = options?.request
     assertEndpointActive(manifest, url, this.logger, request?.method)
     const mode = selectMode(manifest, { ...options, endpoint: url, ...(this.logger && { logger: this.logger }) })
 
-    const selectedAsset = selectAsset(manifest, mode, url).asset
+    const selected = selectAsset(manifest, mode, url)
+    const selectedAsset = selected.asset
+
+    // Verify that the selected asset_contract matches the SAC for selected.asset
+    // before any cap check, trustline check, spend reservation, or fetch call.
+    this._assertAssetContract(manifest, selected)
 
     // Fail closed before any network call if the cap can't account for this asset.
     this._assertCapAsset(selectedAsset)
-
-    await this._checkTrustline(manifest, selectedAsset)
 
     let amount: string
     switch (mode) {
@@ -481,24 +509,38 @@ export class RouteDockClient {
         throw new RouteDockManifestError(`Unknown payment mode: ${mode as string}`)
     }
 
+    if (maxAmount !== undefined) {
+      let ceiling: bigint
+      try {
+        ceiling = usdcToStroops(maxAmount)
+      } catch (cause) {
+        throw new RouteDockPolicyRejectError('max_amount_invalid', { cause })
+      }
+      if (usdcToStroops(amount) > ceiling) {
+        throw new RouteDockPolicyRejectError('max_amount_exceeded')
+      }
+    }
+
+    await this._checkTrustline(manifest, selectedAsset, this._resolveAssetIssuer(manifest, selected))
+
     // Reserve before dispatching so no path can spend outside the cap.
     const reserveId = await this._checkAndReserveSpend(amount, baseUrl, selectedAsset)
 
     let result: PaymentResult
     try {
       if (this.vault?.mode === 'agent-vault') {
-        result = await this._payWithAgentVault(this.vault, url, manifest, mode, request)
+        result = await this._payWithAgentVault(this.vault, url, manifest, mode, request, maxAmount)
       } else if (this.vault?.mode === 'nulth') {
         // Mode/prover validation errors thrown here must also release the
         // reservation, which is why the call sits inside this try block.
-        result = await this._payWithNulthVault(url, manifest, mode, request)
+        result = await this._payWithNulthVault(url, manifest, mode, request, maxAmount)
       } else {
         switch (mode) {
           case 'x402':
-            result = await this.x402.pay(url, manifest, request)
+            result = await this.x402.pay(url, manifest, request, maxAmount)
             break
           case 'mpp-charge':
-            result = await this.charge.pay(url, manifest, request)
+            result = await this.charge.pay(url, manifest, request, maxAmount)
             break
           default:
             throw new RouteDockManifestError(`Unknown payment mode: ${mode as string}`)
@@ -536,6 +578,7 @@ export class RouteDockClient {
     manifest: import('../types.js').RouteDockManifest,
     mode: import('../types.js').PaymentMode,
     request?: import('../types.js').PaymentRequest,
+    maxAmount?: string,
   ): Promise<PaymentResult> {
     if (mode !== 'x402') {
       throw new RouteDockManifestError(
@@ -545,7 +588,7 @@ export class RouteDockClient {
     assertAgentVaultManifest(manifest, this.network)
 
     try {
-      return await this.x402.withSigner(createAgentVaultSigner(vault)).pay(url, manifest, request)
+      return await this.x402.withSigner(createAgentVaultSigner(vault)).pay(url, manifest, request, maxAmount)
     } catch (err) {
       throw toAgentVaultPolicyReject(err) ?? err
     }
@@ -557,6 +600,7 @@ export class RouteDockClient {
     manifest: import('../types.js').RouteDockManifest,
     mode: import('../types.js').PaymentMode,
     request?: import('../types.js').PaymentRequest,
+    maxAmount?: string,
   ): Promise<PaymentResult> {
     const prover = (this.vault as NulthVaultConfig | undefined)?.prover ?? 'mock';
     if (this.network === 'mainnet' && prover === 'mock') {
@@ -571,7 +615,7 @@ export class RouteDockClient {
     try {
       const { signer } = await prepareNulthSigner(this.vault as NulthVaultConfig, manifest, mode, this.network)
       const x402 = this.x402.withSigner(signer)
-      const result = await x402.pay(url, manifest, request)
+      const result = await x402.pay(url, manifest, request, maxAmount)
       return result
     } catch (err) {
       if (err instanceof NulthPolicyError) {
@@ -607,7 +651,9 @@ export class RouteDockClient {
         throw new RouteDockManifestError(`Unknown payment mode: ${mode as string}`)
     }
 
-    const selectedAsset = selectAsset(manifest, mode, url).asset
+    const selected = selectAsset(manifest, mode, url)
+    this._assertAssetContract(manifest, selected)
+    const selectedAsset = selected.asset
 
     return {
       amount,
@@ -630,7 +676,7 @@ export class RouteDockClient {
    */
   async openSession(url: string, options?: SessionOptions): Promise<SessionHandle> {
     const baseUrl = new URL(url).origin
-    const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, this.expectedPayee)
+    const manifest = await fetchManifest(baseUrl, this.retryPolicy, this.manifestTimeoutMs, options?.expectedPayee ?? this.expectedPayee)
     assertEndpointActive(manifest, url, this.logger)
 
     const mode = options?.mode ?? 'mpp-session'
@@ -655,18 +701,71 @@ export class RouteDockClient {
       )
     }
 
+    const selected = selectAsset(manifest, mode, url)
+    this._assertAssetContract(manifest, selected)
+
     const endpointKey = new URL(url).origin
 
     // Reject before the channel opens (opening deposits on-chain), so a
     // non-capped asset never gets as far as locking funds.
     let onSpend: ((amount: string) => Promise<void>) | undefined
     if (this.spendCap) {
-      const sessionAsset = selectAsset(manifest, mode, url).asset
+      const sessionAsset = selected.asset
       this._assertCapAsset(sessionAsset)
       onSpend = (amount: string) => this._recordSessionSpend(amount, endpointKey, sessionAsset)
     }
 
     return this.session.openSession(url, manifest, secret, options, onSpend)
+  }
+
+  private _resolveAssetIssuer(manifest: RouteDockManifest, selected: AssetConfig): string | undefined {
+    if (selected.asset_issuer !== undefined) return selected.asset_issuer
+    if (selected.asset === manifest.asset && selected.asset_contract === manifest.asset_contract) {
+      return manifest.asset_issuer
+    }
+    return undefined
+  }
+
+  /**
+   * Verify that the selected asset's `asset_contract` matches the canonical SAC
+   * derived for `(selected.asset, issuer, this.network)`.
+   *
+   * When the contract cannot be derived (unknown asset with no `asset_issuer`),
+   * fail closed with `asset_contract_mismatch` if a `spendCap` is configured,
+   * or log a single warning and continue when uncapped.
+   */
+  private _assertAssetContract(
+    manifest: RouteDockManifest,
+    selected: AssetConfig,
+    warned?: Set<string>,
+  ): void {
+    const issuer = this._resolveAssetIssuer(manifest, selected)
+    const expected = expectedAssetContract(selected.asset, issuer, this.network)
+    if (expected === undefined) {
+      if (this.spendCap) {
+        throw new RouteDockPolicyRejectError('asset_contract_mismatch', {
+          cause: new Error(
+            `Cannot derive Stellar Asset Contract for ${selected.asset} on ${this.network} while spendCap is configured`,
+          ),
+        })
+      }
+      const warnKey = `${selected.asset}:${selected.asset_contract}`
+      if (!warned || !warned.has(warnKey)) {
+        warned?.add(warnKey)
+        resolveLogger(this.logger)(
+          'warn',
+          `[RouteDock] WARNING: cannot derive Stellar Asset Contract for ${selected.asset} on ${this.network}; proceeding with manifest asset_contract ${selected.asset_contract}`,
+        )
+      }
+      return
+    }
+    if (selected.asset_contract !== expected) {
+      throw new RouteDockPolicyRejectError('asset_contract_mismatch', {
+        cause: new Error(
+          `Manifest asset ${selected.asset} on ${this.network} declared asset_contract ${selected.asset_contract}, expected ${expected}`,
+        ),
+      })
+    }
   }
 
   /**
@@ -733,7 +832,8 @@ export class RouteDockClient {
    * `daily` and `remainingToday` are `null`.
    */
   async getSpendStatus(): Promise<SpendStatus> {
-    const stored = await this._withSpendMutex(() => this.spendStore.read())
+    const scope = this.spendCap ? this._spendScope(this.spendCap) : undefined
+    const stored = parseDailySpend(await this._withSpendMutex(() => this.spendStore.read(scope)))
     const day = new Date().toISOString().slice(0, 10)
     const current = stored && stored.date === day ? stored : null
 
@@ -767,6 +867,14 @@ export class RouteDockClient {
   }
 
   /**
+   * Accumulator scope for this client: the cap bounds one wallet's spend on one
+   * network in one asset, so those three identify the record in a shared store.
+   */
+  private _spendScope(spendCap: SpendCap): SpendScope {
+    return spendScopeKey(this.network, this.keypair.publicKey(), spendCap.asset)
+  }
+
+  /**
    * Reserve spend against local daily caps BEFORE dispatching payment.
    * Returns a reserveId that must be passed to _commitSpend() on success
    * or _rollbackSpend() on failure.
@@ -787,6 +895,7 @@ export class RouteDockClient {
     this._assertCapAsset(asset)
 
     const spendCap = this.spendCap
+    const scope = this._spendScope(spendCap)
     const amountMicros = usdcToStroops(amount)
 
     // Pure function of the previous state: a store that retries (optimistic
@@ -834,12 +943,12 @@ export class RouteDockClient {
         // Atomic across processes: read, check and write happen under the
         // store's own lock, so two clients sharing one store cannot both pass
         // the check against the same total.
-        await store.update(reserve)
+        await store.update(reserve, scope)
       } else {
-        await store.write(reserve(await store.read()))
+        await store.write(reserve(await store.read(scope)), scope)
       }
       const reserveId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
-      this._pendingReserves.set(reserveId, { endpointKey, amountMicros })
+      this._pendingReserves.set(reserveId, { endpointKey, amountMicros, scope })
       return reserveId
     })
   }
@@ -864,7 +973,7 @@ export class RouteDockClient {
     if (!reserve) return
     this._pendingReserves.delete(reserveId)
 
-    const { endpointKey, amountMicros } = reserve
+    const { endpointKey, amountMicros, scope } = reserve
 
     // Pure function of the previous state (see _checkAndReserveSpend).
     // Returns undefined when there is nothing to roll back (e.g. day rollover).
@@ -897,10 +1006,10 @@ export class RouteDockClient {
     await this._withSpendMutex(async () => {
       const store = this.spendStore
       if (store.update) {
-        await store.update(release)
+        await store.update(release, scope)
       } else {
-        const next = release(await store.read())
-        if (next) await store.write(next)
+        const next = release(await store.read(scope))
+        if (next) await store.write(next, scope)
       }
     })
 
