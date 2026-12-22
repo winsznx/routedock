@@ -210,8 +210,8 @@ beforeEach(resetFakeState)
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe('MppChargeClient — success path', () => {
-  it('returns a PaymentResult with mode "mpp-charge" on HTTP 200', async () => {
-    mppxScript = { fetchStatus: 200 }
+  it('returns a paid PaymentResult with mode "mpp-charge" after a 402 challenge', async () => {
+    mppxScript = { fetchStatus: 200, challenge: matchingChallenge() }
     const client = new MppChargeClient(Keypair.random(), 'testnet')
     const result = await client.pay('https://provider.test/price', buildManifest())
     assert.equal(result.mode, 'mpp-charge')
@@ -221,27 +221,62 @@ describe('MppChargeClient — success path', () => {
   })
 
   it('reads txHash from a valid Payment-Receipt header', async () => {
-    mppxScript = { fetchStatus: 200, receiptHeader: receiptHeader(TX_HASH_ABC123) }
+    mppxScript = {
+      fetchStatus: 200,
+      challenge: matchingChallenge(),
+      receiptHeader: receiptHeader(TX_HASH_ABC123),
+    }
     const client = new MppChargeClient(Keypair.random(), 'testnet')
     const result = await client.pay('https://provider.test/price', buildManifest())
     assert.equal(result.txHash, TX_HASH_ABC123)
     assert.deepEqual(result.data, { ok: true })
   })
 
-  it('returns null txHash without failing when the receipt header is missing', async () => {
-    mppxScript = { fetchStatus: 200 }
+  it('returns null txHash on a paid request when the receipt header is missing', async () => {
+    mppxScript = { fetchStatus: 200, challenge: matchingChallenge() }
+    const client = new MppChargeClient(Keypair.random(), 'testnet')
+    const result = await client.pay('https://provider.test/price', buildManifest())
+    assert.equal(result.amount, '0.0008')
+    assert.equal(result.txHash, null)
+    assert.deepEqual(result.data, { ok: true })
+  })
+
+  it('returns null txHash on a paid request when the receipt header is malformed', async () => {
+    mppxScript = {
+      fetchStatus: 200,
+      challenge: matchingChallenge(),
+      receiptHeader: 'not-valid-base64url',
+    }
     const client = new MppChargeClient(Keypair.random(), 'testnet')
     const result = await client.pay('https://provider.test/price', buildManifest())
     assert.equal(result.txHash, null)
     assert.deepEqual(result.data, { ok: true })
   })
+})
 
-  it('returns null txHash without failing when the receipt header is malformed', async () => {
-    mppxScript = { fetchStatus: 200, receiptHeader: 'not-valid-base64url' }
+describe('MppChargeClient — unchallenged 2xx is not a payment (#817)', () => {
+  it('reports amount "0" and no txHash when no 402 challenge was issued', async () => {
+    mppxScript = { fetchStatus: 200 }
     const client = new MppChargeClient(Keypair.random(), 'testnet')
     const result = await client.pay('https://provider.test/price', buildManifest())
+
+    assert.equal(result.amount, '0')
     assert.equal(result.txHash, null)
+    assert.equal(result.mode, 'mpp-charge')
     assert.deepEqual(result.data, { ok: true })
+    // Nothing was signed: the charge manifest price must not be reported as
+    // spent, or RouteDockClient charges the caps for a free response.
+    assert.equal(createCredentialCalls, 0)
+  })
+
+  it('does not report the manifest price even when the 2xx carries a receipt header', async () => {
+    mppxScript = { fetchStatus: 200, receiptHeader: receiptHeader(TX_HASH_ABC123) }
+    const client = new MppChargeClient(Keypair.random(), 'testnet')
+    const result = await client.pay('https://provider.test/price', buildManifest())
+
+    // The header is still surfaced, but nothing was signed, so the manifest
+    // price is not charged against the caps.
+    assert.equal(result.amount, '0')
   })
 })
 
