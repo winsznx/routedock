@@ -1,17 +1,14 @@
 import { assertProviderConfig } from './internal/assertProviderConfig.js'
 import type { MiddlewareHandler } from 'hono'
 import { Keypair } from '@stellar/stellar-sdk'
-import { ExactStellarScheme as ExactStellarFacilitatorScheme } from '@x402/stellar/exact/facilitator'
 import { ExactStellarScheme as ExactStellarServerScheme } from '@x402/stellar/exact/server'
 import { HTTPFacilitatorClient, x402ResourceServer } from '@x402/core/server'
-import { createEd25519Signer } from '@x402/stellar'
 import {
   decodePaymentSignatureHeader,
   encodePaymentRequiredHeader,
   encodePaymentResponseHeader,
 } from '@x402/core/http'
 import type { Network as X402Network } from '@x402/core/types'
-import { stellar as mppCharge } from '@stellar/mpp/charge/server'
 import { stellar as mppChannel, close as channelClose, Store } from '@stellar/mpp/channel/server'
 import { Mppx } from 'mppx/server'
 import type { RouteDockManifest, PaymentMode } from '../types.js'
@@ -40,6 +37,10 @@ import { resolveAssetContract } from '../internal/assetUtils.js'
 import { RouteDockManifestError } from '../errors.js'
 import { readSettleResult } from '../internal/settleResult.js'
 import { recordSessionSettlement } from './internal/vaultSettlement.js'
+import { createLocalX402Settler, type LocalSettlementRetry } from './internal/x402LocalSettlement.js'
+import { createSponsoredCharge, type SponsoredCharge } from './internal/sponsoredCharge.js'
+import { withAccount } from './internal/accountQueue.js'
+import { queueChannelSubmissions } from './internal/channelSubmissions.js'
 import {
   resolveVaultSettlementConfig,
   type VaultSettlementConfig,
@@ -109,21 +110,41 @@ export interface RouteDockHonoOptions {
    * but the runtime may evict the isolate before it completes.
    */
   waitUntil?: (promise: Promise<unknown>) => void
+  /**
+   * Secret keys of funded accounts that submit x402 and mpp-charge
+   * settlements and pay their fees (#834). Payments still go to the manifest
+   * payee. Each account settles one payment per ledger, so N accounts settle
+   * up to N payments per ledger. Defaults to the payee key. On Workers,
+   * isolates cannot share the in-memory queue, so configure about twice as
+   * many signers as isolates settling at once (see the README).
+   */
+  settlementSigners?: readonly string[]
+  /** Retry and queue timing for settlement submission. Defaults suit Stellar ledgers. */
+  settlementRetry?: LocalSettlementRetry
+}
+
+/** The settlement signer secrets, defaulting to the payee key. */
+function settlementSignerSecrets(opts: RouteDockHonoOptions): readonly string[] {
+  return opts.settlementSigners && opts.settlementSigners.length > 0
+    ? opts.settlementSigners
+    : [opts.payeeSecretKey]
 }
 
 function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
   const caip2 = CAIP2[opts.network]
-  const payeeKeypair = Keypair.fromSecret(opts.payeeSecretKey)
-  const signer = createEd25519Signer(opts.payeeSecretKey, caip2)
   const x402Price = opts.pricing.x402!
   const logger = resolveLogger(opts.logger)
   const seenTxStore = opts.seenTxStore ?? new InMemorySeenTxStore({ logger })
 
   const useOzFacilitator = opts.network === 'mainnet' && opts.facilitatorApiKey
 
-  const localFacilitator = new ExactStellarFacilitatorScheme([signer], {
-    areFeesSponsored: true,
-  })
+  // Local settlement goes through the process-wide account queue (#834).
+  const settler = createLocalX402Settler(
+    opts.network,
+    caip2,
+    settlementSignerSecrets(opts),
+    opts.settlementRetry,
+  )
 
   let ozServer: x402ResourceServer | null = null
   if (useOzFacilitator) {
@@ -160,7 +181,7 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
         maxTimeoutSeconds: 60,
         extra: {
           areFeesSponsored: true,
-          ...(useOzFacilitator ? {} : { facilitatorAddresses: [payeeKeypair.publicKey()] }),
+          ...(useOzFacilitator ? {} : { facilitatorAddresses: [...settler.addresses] }),
         },
       }
 
@@ -255,10 +276,7 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
         )
         c.header('X-Payment-Response', paymentResponseHeader)
       } else {
-        const verifyResult = await localFacilitator.verify(
-          payload as Parameters<typeof localFacilitator.verify>[0],
-          requirements,
-        )
+        const verifyResult = await settler.verify(payload, requirements)
         if (!verifyResult.isValid) {
           // Same shape as a settlement failure: 402 + fresh requirements + reason,
           // so a protocol-following client can retry or report why it was refused.
@@ -267,10 +285,16 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
             (verifyResult as { invalidReason?: string }).invalidReason,
           )
         }
-        const settleResult = await localFacilitator.settle(
-          payload as Parameters<typeof localFacilitator.settle>[0],
-          requirements,
-        )
+        const settled = await settler.settle(payload, requirements)
+        if (settled.kind === 'busy') {
+          // The payment is valid but no settlement account could take it.
+          // Nothing reached the chain, so the client can resend the same
+          // signed payment; a 402 would tell it the payment was refused.
+          logger('warn', '[x402] settlement deferred: accounts busy', { reason: settled.reason })
+          c.header('Retry-After', String(settled.retryAfterSeconds))
+          return c.json({ error: 'Payment settlement temporarily unavailable', reason: settled.reason }, 503)
+        }
+        const settleResult = settled.result
         const outcome = readSettleResult(settleResult)
         if (!outcome.ok) {
           return respondPaymentRequired('Payment settlement failed', outcome.reason)
@@ -319,21 +343,24 @@ function createMppChargeHonoHandler(opts: RouteDockHonoOptions): MiddlewareHandl
   const logger = resolveLogger(opts.logger)
   const seenTxStore = opts.seenTxStore ?? new InMemorySeenTxStore({ logger })
 
-  const mppxInstances = new Map<string, unknown>()
+  const mppxInstances = new Map<string, { mppx: unknown; charge: SponsoredCharge }>()
   function getMppx(contract: string) {
     let instance = mppxInstances.get(contract)
     if (!instance) {
-      instance = Mppx.create({
-        secretKey: opts.payeeSecretKey,
-        methods: [
-          mppCharge({
-            recipient,
-            currency: contract,
-            network: networkId,
-            feePayer: { envelopeSigner: opts.payeeSecretKey },
-          }),
-        ],
+      // Submissions queue per fee-payer account, shared with every other
+      // handler in the isolate (#834).
+      const charge = createSponsoredCharge({
+        recipient,
+        currency: contract,
+        network: networkId,
+        accountNetwork: opts.network,
+        signerSecrets: settlementSignerSecrets(opts),
+        ...(opts.settlementRetry ? { retry: opts.settlementRetry } : {}),
       })
+      instance = {
+        mppx: Mppx.create({ secretKey: opts.payeeSecretKey, methods: [charge.method] }),
+        charge,
+      }
       mppxInstances.set(contract, instance)
     }
     return instance
@@ -348,7 +375,7 @@ function createMppChargeHonoHandler(opts: RouteDockHonoOptions): MiddlewareHandl
         endpoint,
         opts.assetContract,
       )
-      const mppx = getMppx(assetContract)
+      const { mppx, charge } = getMppx(assetContract)
       // Extract payer public key from the mppx Payment authorization header.
       let payerAddress: string | null = null
       try {
@@ -424,6 +451,14 @@ function createMppChargeHonoHandler(opts: RouteDockHonoOptions): MiddlewareHandl
       })(c.req.raw)
 
       if (result.status === 402) {
+        const retryAfter = charge.takeBusy(c.req.header('authorization'))
+        if (retryAfter !== undefined) {
+          // Valid charge, but no settlement account could submit it and
+          // nothing reached the chain: ask the client to resend it.
+          logger('warn', '[mpp-charge] settlement deferred: accounts busy')
+          c.header('Retry-After', String(retryAfter))
+          return c.json({ error: 'Payment settlement temporarily unavailable' }, 503)
+        }
         const challenge = result.challenge!
         const headers: Record<string, string> = {}
         challenge.headers.forEach((v: string, k: string) => { headers[k] = v })
@@ -718,14 +753,14 @@ function createMppSessionHandlerState(
     methods: [
       withTypedChannelErrors(
         onVerifiedCredential(
-          mppChannel({
+          queueChannelSubmissions(mppChannel({
             channel: sessionPricing.channelFactory,
             commitmentKey: opts.commitmentPublicKey!,
             network: networkId,
             store: wrappedStore,
             sourceAccount: payeeKeypair.publicKey(),
             feePayer: channelAuthorizer(payeeKeypair),
-          }) as Method.AnyServer,
+          }) as Method.AnyServer, opts.network, payeeKeypair.publicKey()),
           commit,
         ),
       ),
@@ -779,13 +814,17 @@ function createMppSessionHandlerState(
           )
         }
 
-        const closeTxHash = await channelClose({
-          channel: sessionPricing.channelFactory,
-          amount: closeAmount,
-          signature: hexToBytes(closeSig),
-          feePayer: channelAuthorizer(payeeKeypair),
-          network: networkId,
-        })
+        // The close is submitted from the payee account: queue it with the
+        // other settlements from that account (#834).
+        const closeTxHash = await withAccount(opts.network, payeeKeypair.publicKey(), () =>
+          channelClose({
+            channel: sessionPricing.channelFactory,
+            amount: closeAmount,
+            signature: hexToBytes(closeSig),
+            feePayer: channelAuthorizer(payeeKeypair),
+            network: networkId,
+          }),
+        )
 
         // Clean close — suppress any orphan flagging for this session. Only
         // after the close broadcast succeeded: if channelClose throws, the
@@ -1024,3 +1063,4 @@ export {
   type SessionReconcilerOptions,
   type ReconciliationStats,
 } from './SessionReconciler.js'
+export type { LocalSettlementRetry } from './internal/x402LocalSettlement.js'

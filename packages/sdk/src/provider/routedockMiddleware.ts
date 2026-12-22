@@ -9,6 +9,7 @@ import type { SeenTxStore } from './SeenTxStore.js'
 import type { OrphanedSessionInfo } from './MppSessionHandler.js'
 import type { RouteDockLogger } from '../internal/logger.js'
 import type { VaultSettlementConfig } from '../internal/vaultConfig.js'
+import type { LocalSettlementRetry } from './internal/x402LocalSettlement.js'
 
 export interface RouteDockMiddlewareOptions {
   modes: PaymentMode[]
@@ -69,6 +70,17 @@ export interface RouteDockMiddlewareOptions {
    * `AGENT_VAULT_CONTRACT_ID` env vars when unset.
    */
   vaultSettlement?: VaultSettlementConfig
+  /**
+   * Secret keys of funded accounts that submit x402 and mpp-charge
+   * settlements and pay their fees (#834). They only supply fees and sequence
+   * numbers: payments still go to the manifest payee, and the manifest and
+   * `payTo` do not change. Each account settles one payment per ledger, so N
+   * accounts settle up to N concurrent payments per ledger (about 5 s).
+   * Defaults to the payee key.
+   */
+  settlementSigners?: readonly string[]
+  /** Retry and queue timing for settlement submission. Defaults suit Stellar ledgers. */
+  settlementRetry?: LocalSettlementRetry
 }
 
 /**
@@ -116,6 +128,8 @@ export function routedock(opts: RouteDockMiddlewareOptions): RequestHandler {
           ...(opts.onCallbackError ? { onCallbackError: opts.onCallbackError } : {}),
           ...(opts.seenTxStore ? { seenTxStore: opts.seenTxStore } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
+          ...(opts.settlementSigners ? { settlementSigners: opts.settlementSigners } : {}),
+          ...(opts.settlementRetry ? { settlementRetry: opts.settlementRetry } : {}),
         }),
       )
     }
@@ -136,6 +150,8 @@ export function routedock(opts: RouteDockMiddlewareOptions): RequestHandler {
           ...(opts.onCallbackError ? { onCallbackError: opts.onCallbackError } : {}),
           ...(opts.seenTxStore ? { seenTxStore: opts.seenTxStore } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
+          ...(opts.settlementSigners ? { settlementSigners: opts.settlementSigners } : {}),
+          ...(opts.settlementRetry ? { settlementRetry: opts.settlementRetry } : {}),
         }),
       )
     }

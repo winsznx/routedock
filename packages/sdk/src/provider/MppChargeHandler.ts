@@ -1,5 +1,4 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express'
-import { stellar } from '@stellar/mpp/charge/server'
 import { Mppx, Request as MppxRequest } from 'mppx/server'
 import type { RouteDockManifest } from '../types.js'
 import { resolvePayee } from '../internal/payee.js'
@@ -15,6 +14,8 @@ import {
   type SeenTxStore,
 } from './SeenTxStore.js'
 import { resolveAssetContract } from '../internal/assetUtils.js'
+import { createSponsoredCharge, type SponsoredCharge } from './internal/sponsoredCharge.js'
+import type { LocalSettlementRetry } from './internal/x402LocalSettlement.js'
 
 type Network = 'testnet' | 'mainnet'
 
@@ -42,6 +43,13 @@ export interface MppChargeHandlerOptions {
   seenTxStore?: SeenTxStore
   /** Log sink for internal error paths. Defaults to a console-backed logger. */
   logger?: RouteDockLogger
+  /**
+   * Secret keys of funded accounts that sponsor and submit the charge
+   * transaction (#834). Defaults to the payee key.
+   */
+  settlementSigners?: readonly string[]
+  /** Retry and queue timing for settlement submission. */
+  settlementRetry?: LocalSettlementRetry
 }
 
 export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHandler {
@@ -51,21 +59,29 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
   const logger = resolveLogger(opts.logger)
   const seenTxStore = opts.seenTxStore ?? new InMemorySeenTxStore({ logger })
 
-  const mppxInstances = new Map<string, unknown>()
+  const signerSecrets =
+    opts.settlementSigners && opts.settlementSigners.length > 0
+      ? opts.settlementSigners
+      : [opts.payeeSecretKey]
+
+  const mppxInstances = new Map<string, { mppx: unknown; charge: SponsoredCharge }>()
   function getMppx(contract: string) {
     let instance = mppxInstances.get(contract)
     if (!instance) {
-      instance = Mppx.create({
-        secretKey: opts.payeeSecretKey,
-        methods: [
-          stellar.charge({
-            recipient,
-            currency: contract,
-            network: networkId,
-            feePayer: { envelopeSigner: opts.payeeSecretKey },
-          }),
-        ],
+      // Submissions queue per fee-payer account, shared with every other
+      // handler in the process (#834).
+      const charge = createSponsoredCharge({
+        recipient,
+        currency: contract,
+        network: networkId,
+        accountNetwork: opts.network,
+        signerSecrets,
+        ...(opts.settlementRetry ? { retry: opts.settlementRetry } : {}),
       })
+      instance = {
+        mppx: Mppx.create({ secretKey: opts.payeeSecretKey, methods: [charge.method] }),
+        charge,
+      }
       mppxInstances.set(contract, instance)
     }
     return instance
@@ -81,7 +97,7 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
         endpoint,
         opts.assetContract,
       )
-      const mppx = getMppx(assetContract)
+      const { mppx, charge } = getMppx(assetContract)
       // Extract payer public key from the mppx Payment authorization header before
       // the mppx library consumes it. The Payment bearer credential JSON contains
       // a `sender` field with the payer's Stellar G... public key.
@@ -157,6 +173,16 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
       })(fetchReq)
 
       if (result.status === 402) {
+        const authorization = req.headers['authorization']
+        const retryAfter = charge.takeBusy(typeof authorization === 'string' ? authorization : undefined)
+        if (retryAfter !== undefined) {
+          // Valid charge, but no settlement account could submit it and
+          // nothing reached the chain: ask the client to resend it.
+          logger('warn', '[mpp-charge] settlement deferred: accounts busy')
+          res.setHeader('Retry-After', String(retryAfter))
+          res.status(503).json({ error: 'Payment settlement temporarily unavailable' })
+          return
+        }
         const challenge = result.challenge!
         res.status(402)
         challenge.headers.forEach((v: string, k: string) => res.setHeader(k, v))

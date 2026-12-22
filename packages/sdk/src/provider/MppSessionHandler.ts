@@ -19,6 +19,8 @@ import {
 import type { Method } from 'mppx'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { hexToBytes } from '../internal/encoding.js'
+import { withAccount } from './internal/accountQueue.js'
+import { queueChannelSubmissions } from './internal/channelSubmissions.js'
 
 /** Store shape extended with optional atomic update operation. */
 export type ChannelStore = MppxStore.Store & {
@@ -279,14 +281,14 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     methods: [
       withTypedChannelErrors(
         onVerifiedCredential(
-          stellar.channel({
+          queueChannelSubmissions(stellar.channel({
             channel: opts.channelFactory,
             commitmentKey: opts.commitmentPublicKey,
             network: networkId,
             store: wrappedStore,
             sourceAccount: payeeKeypair.publicKey(),
             feePayer: channelAuthorizer(payeeKeypair),
-          }) as Method.AnyServer,
+          }) as Method.AnyServer, opts.network, payeeKeypair.publicKey()),
           commit,
         ),
       ),
@@ -313,13 +315,17 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
         if (closeAmount > 0n && closeSig) {
           const closePayer = record?.payer ?? null
           const vouchersClosed = voucherCount
-          const closeTxHash = await channelClose({
-            channel: opts.channelFactory,
-            amount: closeAmount,
-            signature: hexToBytes(closeSig),
-            feePayer: channelAuthorizer(payeeKeypair),
-            network: networkId,
-          })
+          // The close is submitted from the payee account: queue it with the
+          // other settlements from that account (#834).
+          const closeTxHash = await withAccount(opts.network, payeeKeypair.publicKey(), () =>
+            channelClose({
+              channel: opts.channelFactory,
+              amount: closeAmount,
+              signature: hexToBytes(closeSig),
+              feePayer: channelAuthorizer(payeeKeypair),
+              network: networkId,
+            }),
+          )
 
           // Clean close — suppress any orphan flagging for this session.
           settledCleanly = true
