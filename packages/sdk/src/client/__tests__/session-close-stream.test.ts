@@ -17,10 +17,10 @@
  */
 
 import assert from 'node:assert/strict'
-import { after, beforeEach, before, describe, test, mock } from 'node:test'
+import { after, afterEach, beforeEach, before, describe, test, mock } from 'node:test'
 import { Keypair } from '@stellar/stellar-sdk'
 import { Challenge } from 'mppx'
-import type { RouteDockManifest, SessionOptions } from '../../types.js'
+import type { RouteDockManifest, SessionCloseResult, SessionOptions } from '../../types.js'
 import type { WebSocketFactory } from '../MppSessionClient.js'
 
 const CHANNEL_CONTRACT = 'CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUCAH'
@@ -29,12 +29,31 @@ const SESSION_URL = 'https://provider.test/stream/orderbook'
 
 // ── Executed mppx fetch counters ──────────────────────────────────────────────
 
-/** Incremented once per mppx.fetch() — i.e. once per signed HTTP voucher. */
+/** Incremented once per mppx.fetch() — i.e. once per HTTP voucher attempt. */
 let fetchCallCount = 0
+/** Incremented once per HTTP helpers.createCredential() signature. */
+let httpCreateCredentialCallCount = 0
 /** Incremented once per mpp-session-ws HTTP 402 probe. */
 let rawFetchCallCount = 0
 /** Incremented once per mpp-session-ws voucher credential signature. */
 let createCredentialCallCount = 0
+/** AbortSignals passed into mppx.fetch() across the current test. */
+let capturedFetchSignals: Array<AbortSignal | undefined> = []
+
+type SignedProgressHandler = (event: { type: 'signed'; cumulativeAmount: string }) => void
+let capturedOnProgress: SignedProgressHandler | undefined
+
+type OnChallenge = (
+  challenge: Challenge.Challenge,
+  helpers: { createCredential: (context?: { cumulativeAmount?: string }) => Promise<string> },
+) => Promise<string | undefined>
+
+type ScriptedHttpFetch = (args: {
+  init: RequestInit | undefined
+  triggerChallenge: () => Promise<string | undefined>
+}) => Promise<Response>
+
+let scriptedHttpFetches: ScriptedHttpFetch[] = []
 
 function buildWsProbeChallenge(): Challenge.Challenge {
   return Challenge.from({
@@ -50,53 +69,57 @@ function buildWsProbeChallenge(): Challenge.Challenge {
   })
 }
 
-let capturedOnProgress: ((event: { type: 'signed'; cumulativeAmount: string }) => void) | null = null
-
 mock.module('@stellar/mpp/channel/client', {
   namedExports: {
     stellar: {
-      channel: (opts: { onProgress?: (event: { type: 'signed'; cumulativeAmount: string }) => void }) => {
-        capturedOnProgress = opts.onProgress ?? null
+      channel: (opts?: { onProgress?: SignedProgressHandler }) => {
+        capturedOnProgress = opts?.onProgress
         return {}
       },
     },
   },
 })
 
-type OnChallenge = (
-  challenge: Challenge.Challenge,
-  helpers: { createCredential: (context?: { cumulativeAmount?: string }) => Promise<string> },
-) => Promise<string | undefined>
-
 mock.module('mppx/client', {
   namedExports: {
     Mppx: {
       create: (config: { onChallenge?: OnChallenge }) => ({
-        fetch: async (): Promise<Response> => {
+        fetch: async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
           fetchCallCount++
-          // Answer the provider's 402 the way mppx does, so the session's
-          // guard and spend check run for every voucher.
-          await config.onChallenge?.(
-            Challenge.from({
-              id: 'close-stream-test',
-              realm: 'provider.test',
-              method: 'stellar',
-              intent: 'channel',
-              request: { amount: '1000', channel: CHANNEL_CONTRACT },
-            }),
-            {
-              createCredential: async (context) => {
-                if (context?.cumulativeAmount !== undefined) {
-                  capturedOnProgress?.({
-                    type: 'signed',
-                    cumulativeAmount: context.cumulativeAmount,
-                  })
-                }
-                return 'Payment fake-credential'
+          const seq = fetchCallCount
+          capturedFetchSignals.push(init?.signal ?? undefined)
+          const triggerChallenge = async (): Promise<string | undefined> =>
+            config.onChallenge?.(
+              Challenge.from({
+                id: 'close-stream-test',
+                realm: 'provider.test',
+                method: 'stellar',
+                intent: 'channel',
+                request: { amount: '1000', channel: CHANNEL_CONTRACT },
+              }),
+              {
+                createCredential: async (context) => {
+                  httpCreateCredentialCallCount++
+                  if (context?.cumulativeAmount !== undefined) {
+                    capturedOnProgress?.({
+                      type: 'signed',
+                      cumulativeAmount: context.cumulativeAmount,
+                    })
+                  }
+                  return 'Payment fake-credential'
+                },
               },
-            },
-          )
-          return new Response(JSON.stringify({ seq: fetchCallCount }), {
+            )
+
+          const scripted = scriptedHttpFetches.shift()
+          if (scripted) {
+            return scripted({ init, triggerChallenge })
+          }
+
+          // Default: answer the provider's 402 immediately so existing tests
+          // run synchronously per pull.
+          await triggerChallenge()
+          return new Response(JSON.stringify({ seq }), {
             status: 200,
             headers: { 'content-type': 'application/json' },
           })
@@ -108,8 +131,17 @@ mock.module('mppx/client', {
             headers: { 'WWW-Authenticate': Challenge.serialize(buildWsProbeChallenge()) },
           })
         },
-        createCredential: async (): Promise<string> => {
+        createCredential: async (
+          _response: Response,
+          context?: { cumulativeAmount?: string },
+        ): Promise<string> => {
           createCredentialCallCount++
+          if (context?.cumulativeAmount !== undefined) {
+            capturedOnProgress?.({
+              type: 'signed',
+              cumulativeAmount: context.cumulativeAmount,
+            })
+          }
           return 'Payment ws-voucher-credential'
         },
       }),
@@ -119,6 +151,7 @@ mock.module('mppx/client', {
 
 const { MppSessionClient } = await import('../MppSessionClient.js')
 const { RouteDockChannelStateError } = await import('../../errors.js')
+const { usdcToStroops } = await import('../../internal/usdc.js')
 
 // ── Fake Soroban RPC for close() ──────────────────────────────────────────────
 
@@ -131,7 +164,9 @@ const DEFAULT_ACCOUNT = {
   incrementSequenceNumber: () => undefined,
 }
 
-let prepareCommitmentAmounts: unknown[] = []
+const COMMITMENT_BYTES = Buffer.from([1, 2, 3, 4])
+let prepareCommitmentAmounts: bigint[] = []
+let onSimulateTransaction: (() => void) | undefined
 
 function buildFakeSdk() {
   class FakeServer {
@@ -140,7 +175,8 @@ function buildFakeSdk() {
       return DEFAULT_ACCOUNT
     }
     async simulateTransaction() {
-      return { result: { retval: { bytes: () => Buffer.from([1, 2, 3, 4]) } } }
+      onSimulateTransaction?.()
+      return { result: { retval: { bytes: () => COMMITMENT_BYTES } } }
     }
     async prepareTransaction(tx: unknown) {
       return tx
@@ -154,7 +190,10 @@ function buildFakeSdk() {
     constructor(_address: string) {}
     call(fn: string, ...args: unknown[]) {
       if (fn === 'prepare_commitment') {
-        prepareCommitmentAmounts.push((args[0] as { __scval: unknown })?.__scval)
+        const first = args[0] as { __scval?: unknown } | undefined
+        if (first && typeof first.__scval === 'bigint') {
+          prepareCommitmentAmounts.push(first.__scval)
+        }
       }
       return { __op: fn, args }
     }
@@ -196,26 +235,78 @@ before(() => {
 const originalFetch = globalThis.fetch
 let deleteCallCount = 0
 let deleteBodies: Array<{ amount?: string; signature?: string }> = []
+interface DeleteRecord {
+  txHash: string
+  amount: string
+  signature: string
+}
+let deleteRecords: DeleteRecord[] = []
+let settledResultsByTxHash = new Map<string, SessionCloseResult>()
+
+function recordDeleteInit(init: RequestInit | undefined, txHash: string): void {
+  if (typeof init?.body === 'string') {
+    const parsed = JSON.parse(init.body) as { amount: string; signature: string }
+    deleteBodies.push(parsed)
+    deleteRecords.push({
+      txHash,
+      amount: parsed.amount,
+      signature: parsed.signature,
+    })
+  }
+}
 
 beforeEach(() => {
   fetchCallCount = 0
+  httpCreateCredentialCallCount = 0
   rawFetchCallCount = 0
   createCredentialCallCount = 0
-  deleteCallCount = 0
+  capturedFetchSignals = []
+  scriptedHttpFetches = []
   prepareCommitmentAmounts = []
+  onSimulateTransaction = undefined
+  deleteCallCount = 0
   deleteBodies = []
+  deleteRecords = []
+  settledResultsByTxHash = new Map()
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    let txHash = `CLOSE_TX_HASH_${deleteCallCount}`
     if (init?.method === 'DELETE') {
       deleteCallCount++
-      if (typeof init.body === 'string') {
-        deleteBodies.push(JSON.parse(init.body) as { amount?: string; signature?: string })
-      }
+      txHash = `CLOSE_TX_HASH_${deleteCallCount}`
+      recordDeleteInit(init, txHash)
     }
-    return new Response(JSON.stringify({ closeTxHash: `CLOSE_TX_HASH_${deleteCallCount}` }), {
+    return new Response(JSON.stringify({ closeTxHash: txHash }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
     })
   }) as typeof globalThis.fetch
+})
+
+afterEach(() => {
+  // Every close attempt in every test must pass the exact same cumulative to
+  // prepare_commitment, the DELETE body, and SessionCloseResult.totalPaid (#810).
+  assert.equal(
+    prepareCommitmentAmounts.length,
+    deleteRecords.length,
+    'every DELETE must pair 1:1 with a prepare_commitment simulation',
+  )
+  for (let i = 0; i < deleteRecords.length; i++) {
+    const record = deleteRecords[i]!
+    const simulated = prepareCommitmentAmounts[i]!
+    assert.equal(
+      BigInt(record.amount),
+      simulated,
+      `DELETE #${i + 1} amount (${record.amount}) must equal prepare_commitment (${simulated})`,
+    )
+    const settled = settledResultsByTxHash.get(record.txHash)
+    if (settled) {
+      assert.equal(
+        usdcToStroops(settled.totalPaid),
+        simulated,
+        `totalPaid (${settled.totalPaid}) must equal prepare_commitment (${simulated}) and DELETE amount (${record.amount})`,
+      )
+    }
+  }
 })
 
 after(() => {
@@ -256,19 +347,29 @@ function buildManifest(): RouteDockManifest {
   }
 }
 
-function openHandle(
+async function openHandle(
   options: SessionOptions,
   onSpend?: (amount: string) => Promise<void>,
   webSocketFactory?: WebSocketFactory,
 ) {
   const client = new MppSessionClient(agentKeypair, 'testnet', undefined, webSocketFactory)
-  return client.openSession(
+  const handle = await client.openSession(
     SESSION_URL,
     buildManifest(),
     commitmentKeypair.secret(),
     options,
     onSpend,
   )
+  handle.on('session:closed', (result) => {
+    settledResultsByTxHash.set(result.closeTxHash, result)
+  })
+  const rawClose = handle.close.bind(handle)
+  handle.close = async () => {
+    const result = await rawClose()
+    settledResultsByTxHash.set(result.closeTxHash, result)
+    return result
+  }
+  return handle
 }
 
 const isSessionClosed = (err: unknown): boolean =>
@@ -393,14 +494,17 @@ describe('SessionHandle.close() idempotency and WebSocket teardown (#726)', () =
     let releaseDelete!: () => void
     const deleteStarted = new Promise<void>((resolve) => {
       globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        let txHash = `CLOSE_TX_HASH_${deleteCallCount}`
         if (init?.method === 'DELETE') {
           deleteCallCount++
+          txHash = `CLOSE_TX_HASH_${deleteCallCount}`
+          recordDeleteInit(init, txHash)
           resolve()
           await new Promise<void>((r) => {
             releaseDelete = r
           })
         }
-        return new Response(JSON.stringify({ closeTxHash: `CLOSE_TX_HASH_${deleteCallCount}` }), {
+        return new Response(JSON.stringify({ closeTxHash: txHash }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         })
@@ -426,8 +530,11 @@ describe('SessionHandle.close() idempotency and WebSocket teardown (#726)', () =
   test('a rejected close() can be retried and the retry sends a new DELETE', async () => {
     // #given a provider that rejects the first DELETE with HTTP 400 and succeeds on the second
     globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      let txHash = `CLOSE_TX_HASH_${deleteCallCount}`
       if (init?.method === 'DELETE') {
         deleteCallCount++
+        txHash = `CLOSE_TX_HASH_${deleteCallCount}`
+        recordDeleteInit(init, txHash)
         if (deleteCallCount === 1) {
           return new Response(JSON.stringify({ error: 'temporary state error' }), {
             status: 400,
@@ -435,7 +542,7 @@ describe('SessionHandle.close() idempotency and WebSocket teardown (#726)', () =
           })
         }
       }
-      return new Response(JSON.stringify({ closeTxHash: `CLOSE_TX_HASH_${deleteCallCount}` }), {
+      return new Response(JSON.stringify({ closeTxHash: txHash }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       })
@@ -593,5 +700,264 @@ describe('MppSessionClient — resumed session close() (#818)', () => {
       totalPaid: '0.0007000',
       vouchersIssued: 2,
     })
+  })
+})
+
+interface Deferred402Gate {
+  started: Promise<void>
+  signal: () => AbortSignal | undefined
+  release402: () => void
+  settled: Promise<void>
+}
+
+/**
+ * Scripts one mppx.fetch() call that stays in flight until `release402()` is
+ * called, then runs `onChallenge` (mirroring a late HTTP 402 arriving after
+ * `close()` has already started).
+ */
+function createDeferred402Fetch(): { gate: Deferred402Gate; handler: ScriptedHttpFetch } {
+  let markStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve
+  })
+  let release402!: () => void
+  const waitFor402 = new Promise<void>((resolve) => {
+    release402 = resolve
+  })
+  let markSettled!: () => void
+  const settled = new Promise<void>((resolve) => {
+    markSettled = resolve
+  })
+  let capturedSignal: AbortSignal | undefined
+
+  const handler: ScriptedHttpFetch = async ({ init, triggerChallenge }) => {
+    capturedSignal = init?.signal ?? undefined
+    markStarted()
+    await waitFor402
+    try {
+      await triggerChallenge()
+      return new Response(JSON.stringify({ late: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    } finally {
+      markSettled()
+    }
+  }
+
+  return {
+    gate: {
+      started,
+      signal: () => capturedSignal,
+      release402,
+      settled,
+    },
+    handler,
+  }
+}
+
+describe('In-flight HTTP voucher requests and settlement snapshot on close() (#810)', () => {
+  test('sequential stream with pending request aborts on close() and signs zero new vouchers when 402 arrives', async () => {
+    // #given one settled voucher (1000 stroops) followed by an in-flight second request
+    let spendChecks = 0
+    const handle = await openHandle({ maxDurationMs: 0 }, async () => {
+      spendChecks++
+    })
+    const iter = handle.stream()[Symbol.asyncIterator]()
+    await iter.next()
+    assert.equal(httpCreateCredentialCallCount, 1)
+    assert.equal(spendChecks, 1)
+
+    const { gate, handler } = createDeferred402Fetch()
+    scriptedHttpFetches.push(handler)
+
+    const pendingPull = iter.next()
+    await gate.started
+    assert.equal(gate.signal()?.aborted, false, 'request is in flight before close()')
+
+    // #when close() is called while the second request is pending, and the 402 arrives afterwards
+    const closing = handle.close()
+    assert.equal(
+      gate.signal()?.aborted,
+      true,
+      'close() synchronously aborts the pending HTTP voucher request',
+    )
+
+    gate.release402()
+    await gate.settled
+    const closeResult = await closing
+
+    // #then zero new credentials were signed, zero new spend checks ran, and settlement matches 1000 stroops
+    await assert.rejects(() => pendingPull, isSessionClosed)
+    assert.equal(httpCreateCredentialCallCount, 1, 'zero new createCredential calls after close()')
+    assert.equal(spendChecks, 1, 'zero new onSpend calls after close()')
+    assert.equal(prepareCommitmentAmounts[0], 1000n)
+    assert.equal(deleteRecords[0]?.amount, '1000')
+    assert.equal(usdcToStroops(closeResult.totalPaid), 1000n)
+  })
+
+  test('pipelined stream (concurrency 3) with three pending requests aborts all three and signs zero vouchers when 402s arrive', async () => {
+    // #given a pipelined stream with three requests pending in flight
+    let spendChecks = 0
+    const d1 = createDeferred402Fetch()
+    const d2 = createDeferred402Fetch()
+    const d3 = createDeferred402Fetch()
+    scriptedHttpFetches.push(d1.handler, d2.handler, d3.handler)
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      const handle = await openHandle({ maxDurationMs: 0 }, async () => {
+        spendChecks++
+      })
+      const iter = handle.stream({ concurrency: 3 })[Symbol.asyncIterator]()
+      const pendingPull = iter.next()
+
+      await Promise.all([d1.gate.started, d2.gate.started, d3.gate.started])
+      assert.equal(d1.gate.signal()?.aborted, false)
+      assert.equal(d2.gate.signal()?.aborted, false)
+      assert.equal(d3.gate.signal()?.aborted, false)
+
+      // #when close() starts and all three 402 challenges arrive afterwards
+      const closing = handle.close()
+      assert.equal(d1.gate.signal()?.aborted, true, 'slot 1 aborted on close()')
+      assert.equal(d2.gate.signal()?.aborted, true, 'slot 2 aborted on close()')
+      assert.equal(d3.gate.signal()?.aborted, true, 'slot 3 aborted on close()')
+
+      d1.gate.release402()
+      d2.gate.release402()
+      d3.gate.release402()
+      await Promise.all([d1.gate.settled, d2.gate.settled, d3.gate.settled])
+
+      const closeResult = await closing
+
+      // #then zero vouchers were signed, zero spend checks ran, and settlement commits 0 stroops
+      await assert.rejects(() => pendingPull, isSessionClosed)
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(unhandled.length, 0)
+      assert.equal(httpCreateCredentialCallCount, 0)
+      assert.equal(spendChecks, 0)
+      assert.equal(prepareCommitmentAmounts[0], 0n)
+      assert.equal(deleteRecords[0]?.amount, '0')
+      assert.equal(usdcToStroops(closeResult.totalPaid), 0n)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  test('maxDurationMs timer auto-close aborts a pending voucher request and prevents signing when its 402 arrives', async () => {
+    // #given a short-lived session with a pending sequential voucher request
+    let spendChecks = 0
+    const { gate, handler } = createDeferred402Fetch()
+    scriptedHttpFetches.push(handler)
+
+    const handle = await openHandle({ maxDurationMs: 25 }, async () => {
+      spendChecks++
+    })
+    const autoClosed = new Promise<SessionCloseResult>((resolve) => {
+      handle.on('session:closed', (payload) => resolve(payload))
+    })
+
+    const iter = handle.stream()[Symbol.asyncIterator]()
+    const pendingPull = iter.next()
+    await gate.started
+    assert.equal(gate.signal()?.aborted, false)
+
+    // #when the maxDurationMs timer fires auto-close and the 402 arrives afterwards
+    const closeResult = await autoClosed
+    assert.equal(gate.signal()?.aborted, true, 'timer auto-close aborts pending HTTP request')
+
+    gate.release402()
+    await gate.settled
+
+    // #then zero credentials were signed, zero spend checks ran, and settlement stays at 0
+    await assert.rejects(() => pendingPull, isSessionClosed)
+    assert.equal(httpCreateCredentialCallCount, 0)
+    assert.equal(spendChecks, 0)
+    assert.equal(prepareCommitmentAmounts[0], 0n)
+    assert.equal(deleteRecords[0]?.amount, '0')
+    assert.equal(usdcToStroops(closeResult.totalPaid), 0n)
+  })
+
+  test('runClose snapshots currentCumulative so prepare_commitment, DELETE amount, and totalPaid match even if a signing event fires mid-close', async () => {
+    // #given a session with two signed vouchers (2000 stroops)
+    const handle = await openHandle({ maxDurationMs: 0 })
+    const iter = handle.stream()[Symbol.asyncIterator]()
+    await iter.next()
+    await iter.next()
+    assert.equal(handle.stats().currentCumulative, '0.0002000')
+
+    // Inject a late 'signed' progress event right after prepare_commitment is
+    // simulated and before close() sends its DELETE request.
+    onSimulateTransaction = () => {
+      capturedOnProgress?.({ type: 'signed', cumulativeAmount: '3000' })
+    }
+
+    // #when close() runs across that mid-close signing event
+    const closeResult = await handle.close()
+
+    // #then prepare_commitment, DELETE body amount, and totalPaid all equal the 2000-stroop snapshot
+    assert.equal(prepareCommitmentAmounts.length, 1)
+    assert.equal(deleteRecords.length, 1)
+    assert.equal(prepareCommitmentAmounts[0], 2000n)
+    assert.equal(deleteRecords[0]!.amount, '2000')
+    assert.equal(usdcToStroops(closeResult.totalPaid), 2000n)
+    assert.equal(closeResult.totalPaid, '0.0002000')
+    assert.equal(closeResult.vouchersIssued, 2)
+    assert.equal(
+      commitmentKeypair.verify(COMMITMENT_BYTES, Buffer.from(deleteRecords[0]!.signature, 'hex')),
+      true,
+    )
+  })
+
+  test('aborting an active fetch when close() runs rejects the pending pull with session closed without signing', async () => {
+    // #given a fetch implementation that rejects immediately when init.signal aborts
+    let spendChecks = 0
+    let markStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve
+    })
+
+    scriptedHttpFetches.push(
+      ({ init }) =>
+        new Promise<Response>((_resolve, reject) => {
+          markStarted()
+          const signal = init?.signal
+          if (signal?.aborted) {
+            reject(new DOMException('The operation was aborted', 'AbortError'))
+            return
+          }
+          signal?.addEventListener(
+            'abort',
+            () => {
+              reject(new DOMException('The operation was aborted', 'AbortError'))
+            },
+            { once: true },
+          )
+        }),
+    )
+
+    const handle = await openHandle({ maxDurationMs: 0 }, async () => {
+      spendChecks++
+    })
+    const iter = handle.stream()[Symbol.asyncIterator]()
+    const pendingPull = iter.next()
+    await started
+
+    // #when close() runs and aborts the active fetch signal
+    const [closeResult] = await Promise.all([
+      handle.close(),
+      assert.rejects(() => pendingPull, isSessionClosed),
+    ])
+
+    // #then the pull rejected as session closed, zero credentials/spends ran, and settlement is consistent
+    assert.equal(capturedFetchSignals[0]?.aborted, true)
+    assert.equal(httpCreateCredentialCallCount, 0)
+    assert.equal(spendChecks, 0)
+    assert.equal(usdcToStroops(closeResult.totalPaid), 0n)
   })
 })
