@@ -98,14 +98,21 @@ export class MppChargeClient {
         throw await paymentRejectedError('MPP charge failed', response.status, response)
       }
 
+      // A 2xx with no 402 challenge means mppx returned the response unchanged
+      // and `onChallenge` never ran: no credential was created, so nothing was
+      // signed. That is a free path under the same origin (or a route outside
+      // the paywall), not a payment, so it reports amount '0' and txHash null,
+      // the same shape X402Client returns for a free path, and RouteDockClient
+      // releases the spend reservation instead of charging the manifest price
+      // against the caps. See #817.
+      const signed = signedAmount
+      const paid = signed !== undefined
       const txHash = readSettlementHash(response)
 
-      const amount = signedAmount ?? pricing.amount
+      const amount = signed ?? '0'
       const body = await readPaymentResponse(
         response,
-        signedAmount !== undefined || txHash !== null
-          ? { txHash, mode: 'mpp-charge', amount }
-          : undefined,
+        paid ? { txHash, mode: 'mpp-charge', amount } : undefined,
       )
       return {
         ...body,
