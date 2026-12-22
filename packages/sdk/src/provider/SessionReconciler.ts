@@ -14,6 +14,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { usdcToStroops } from '../internal/usdc.js'
 import { hexToBytes } from '../internal/encoding.js'
 import { channelAuthorizer, formatMppError } from './mppCompatibility.js'
+import { withAccount } from './internal/accountQueue.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 
 type Network = 'testnet' | 'mainnet'
@@ -132,13 +133,17 @@ export async function reconcileAbandonedSessions(
           opts.channelClose ??
           (await import('@stellar/mpp/channel/server')).close
 
-        const closeTxHash = await closeFn({
-          channel: channelId,
-          amount: closeAmount,
-          signature: closeSig,
-          feePayer: channelAuthorizer(payeeKeypair),
-          network: networkId as 'stellar:testnet' | 'stellar:pubnet',
-        })
+        // Submitted from the payee account: queue it with the provider's
+        // other settlements from that account in this process (#834).
+        const closeTxHash = await withAccount(opts.network, payeeKeypair.publicKey(), () =>
+          closeFn({
+            channel: channelId,
+            amount: closeAmount,
+            signature: closeSig,
+            feePayer: channelAuthorizer(payeeKeypair),
+            network: networkId as 'stellar:testnet' | 'stellar:pubnet',
+          }),
+        )
 
         // Mark session as recovered
         const totalPaid = (Number(closeAmount) / 1e7).toFixed(7)

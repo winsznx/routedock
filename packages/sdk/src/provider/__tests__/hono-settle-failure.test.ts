@@ -31,7 +31,7 @@ type SettleResponse = {
 let settleResult: SettleResponse = {
   success: false,
   transaction: '',
-  errorReason: 'settle_exact_stellar_transaction_submission_failed',
+  errorReason: 'settle_exact_stellar_transaction_failed',
 }
 let settleCalls = 0
 let verifyResult: { isValid: boolean; invalidReason?: string } = { isValid: true }
@@ -155,7 +155,7 @@ beforeEach(() => {
   settleResult = {
     success: false,
     transaction: '',
-    errorReason: 'settle_exact_stellar_transaction_submission_failed',
+    errorReason: 'settle_exact_stellar_transaction_failed',
   }
 })
 
@@ -171,7 +171,7 @@ describe('routedockHono x402 — settle returns success: false (local facilitato
     assert.ok(res.headers.get('x-payment-requirements'))
     const body = (await res.json()) as { error: string; reason?: string }
     assert.equal(body.error, 'Payment settlement failed')
-    assert.equal(body.reason, 'settle_exact_stellar_transaction_submission_failed')
+    assert.equal(body.reason, 'settle_exact_stellar_transaction_failed')
 
     assert.equal(h.downstream.called, false, 'downstream handler must not run')
     assert.deepEqual(h.seenSet, [], 'no idempotency record for a failed settle')
@@ -203,6 +203,26 @@ describe('routedockHono x402 — settle returns success: false (local facilitato
     await new Promise((r) => setImmediate(r))
     assert.equal(h.settled.length, 1)
     assert.equal(h.settled[0]?.[0], 'TX_HASH_1')
+  })
+})
+
+describe('routedockHono x402 — settlement submission refused (local facilitator, #834)', () => {
+  it('retries on a fresh sequence, then answers 503 with Retry-After instead of rejecting the payment', async () => {
+    settleResult = {
+      success: false,
+      transaction: '',
+      errorReason: 'settle_exact_stellar_transaction_submission_failed',
+    }
+    const h = makeHarness({ settlementRetry: { attempts: 2, delaysMs: [1] } })
+    const res = await paidRequest(h.app)
+    assert.equal(settleCalls, 2, 'rebuilt and resubmitted once')
+    assert.equal(res.status, 503)
+    assert.ok(Number(res.headers.get('retry-after')) > 0)
+    assert.equal(res.headers.get('x-payment-response'), null)
+    await new Promise((r) => setImmediate(r))
+    assert.equal(h.downstream.called, false, 'downstream handler must not run')
+    assert.deepEqual(h.seenSet, [], 'no idempotency record, so the client can resend the same payment')
+    assert.deepEqual(h.settled, [])
   })
 })
 

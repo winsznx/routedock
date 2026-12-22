@@ -27,6 +27,23 @@ export interface Env {
   SUPABASE_SERVICE_KEY?: string
   /** Public origin used when recording settlements, e.g. https://api-a.routedock.xyz */
   PUBLIC_BASE_URL?: string
+  /**
+   * Optional comma-separated secret keys of funded accounts that submit
+   * settlements and pay their fees, so concurrent payments do not share the
+   * payee's sequence number (#834). Set with `wrangler secret put`. Isolates
+   * cannot share the in-memory queue, so configure about twice as many
+   * signers as isolates settling at once; see the SDK README.
+   */
+  STELLAR_SETTLEMENT_SIGNERS?: string
+}
+
+/** Splits STELLAR_SETTLEMENT_SIGNERS; undefined when unset or blank. */
+export function parseSettlementSigners(value: string | undefined): string[] | undefined {
+  const signers = (value ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+  return signers.length > 0 ? signers : undefined
 }
 
 function createApp(env: Env, ctx: ExecutionContext): Hono {
@@ -64,6 +81,8 @@ function createApp(env: Env, ctx: ExecutionContext): Hono {
     )
   }
 
+  const settlementSigners = parseSettlementSigners(env.STELLAR_SETTLEMENT_SIGNERS)
+
   const providerUrl = `${env.PUBLIC_BASE_URL ?? 'https://api-a.routedock.xyz'}/price`
 
   const app = new Hono()
@@ -86,6 +105,7 @@ function createApp(env: Env, ctx: ExecutionContext): Hono {
       payeeSecretKey: env.STELLAR_PAYEE_SECRET,
       manifest,
       seenTxStore,
+      ...(settlementSigners ? { settlementSigners } : {}),
       ...(env.OPENZEPPELIN_API_KEY ? { facilitatorApiKey: env.OPENZEPPELIN_API_KEY } : {}),
       onSettled: async (txHash, amount, mode, payer) => {
         console.log(`[settled] mode=${mode} txHash=${txHash} amount=${amount} payer=${payer ?? 'unknown'}`)

@@ -1,9 +1,6 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express'
-import { Keypair } from '@stellar/stellar-sdk'
-import { ExactStellarScheme as ExactStellarFacilitatorScheme } from '@x402/stellar/exact/facilitator'
 import { ExactStellarScheme as ExactStellarServerScheme } from '@x402/stellar/exact/server'
 import { HTTPFacilitatorClient, x402ResourceServer } from '@x402/core/server'
-import { createEd25519Signer } from '@x402/stellar'
 import {
   decodePaymentSignatureHeader,
   encodePaymentRequiredHeader,
@@ -25,6 +22,7 @@ import {
   type SeenTxStore,
 } from './SeenTxStore.js'
 import { readSettleResult } from '../internal/settleResult.js'
+import { createLocalX402Settler, type LocalSettlementRetry } from './internal/x402LocalSettlement.js'
 
 type Network = 'testnet' | 'mainnet'
 
@@ -51,22 +49,35 @@ export interface X402HandlerOptions {
   seenTxStore?: SeenTxStore
   /** Log sink for internal error paths. Defaults to a console-backed logger. */
   logger?: RouteDockLogger
+  /**
+   * Secret keys of funded accounts that submit settlements and pay their fees
+   * (#834). Payments still go to the manifest payee. Each account settles one
+   * payment per ledger, so N accounts settle up to N payments per ledger.
+   * Defaults to the payee key.
+   */
+  settlementSigners?: readonly string[]
+  /** Retry and queue timing for settlement submission. Defaults suit Stellar ledgers. */
+  settlementRetry?: LocalSettlementRetry
 }
 
 export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
   const caip2 = CAIP2[opts.network]
-  const payeeKeypair = Keypair.fromSecret(opts.payeeSecretKey)
-  const signer = createEd25519Signer(opts.payeeSecretKey, caip2)
   const logger = resolveLogger(opts.logger)
   const seenTxStore = opts.seenTxStore ?? new InMemorySeenTxStore({ logger })
 
   const useOzFacilitator = opts.network === 'mainnet' && opts.facilitatorApiKey
 
   // Mainnet: OZ hosted facilitator via x402ResourceServer
-  // Testnet: local ExactStellarFacilitatorScheme (OZ facilitator does not serve testnet)
-  const localFacilitator = new ExactStellarFacilitatorScheme([signer], {
-    areFeesSponsored: true,
-  })
+  // Testnet: local ExactStellarFacilitatorScheme (OZ facilitator does not serve testnet),
+  // settling from the signer accounts through the shared account queue.
+  const settler = createLocalX402Settler(
+    opts.network,
+    caip2,
+    opts.settlementSigners && opts.settlementSigners.length > 0
+      ? opts.settlementSigners
+      : [opts.payeeSecretKey],
+    opts.settlementRetry,
+  )
 
   let ozServer: x402ResourceServer | null = null
   if (useOzFacilitator) {
@@ -105,7 +116,7 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
         maxTimeoutSeconds: 60,
         extra: {
           areFeesSponsored: true,
-          ...(useOzFacilitator ? {} : { facilitatorAddresses: [payeeKeypair.publicKey()] }),
+          ...(useOzFacilitator ? {} : { facilitatorAddresses: [...settler.addresses] }),
         },
       }
 
@@ -223,10 +234,7 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
           ),
         )
       } else {
-        const verifyResult = await localFacilitator.verify(
-          payload as Parameters<typeof localFacilitator.verify>[0],
-          requirements,
-        )
+        const verifyResult = await settler.verify(payload, requirements)
         if (!verifyResult.isValid) {
           // Same shape as a settlement failure: 402 + fresh requirements + reason,
           // so a protocol-following client can retry or report why it was refused.
@@ -236,10 +244,19 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
           )
           return
         }
-        const settleResult = await localFacilitator.settle(
-          payload as Parameters<typeof localFacilitator.settle>[0],
-          requirements,
-        )
+        const settled = await settler.settle(payload, requirements)
+        if (settled.kind === 'busy') {
+          // The payment is valid but no settlement account could take it.
+          // Nothing reached the chain, so the client can resend the same
+          // signed payment; a 402 would tell it the payment was refused.
+          logger('warn', '[x402] settlement deferred: accounts busy', { reason: settled.reason })
+          res
+            .status(503)
+            .setHeader('Retry-After', String(settled.retryAfterSeconds))
+            .json({ error: 'Payment settlement temporarily unavailable', reason: settled.reason })
+          return
+        }
+        const settleResult = settled.result
         const outcome = readSettleResult(settleResult)
         if (!outcome.ok) {
           await respondPaymentRequired('Payment settlement failed', outcome.reason)

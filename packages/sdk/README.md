@@ -322,6 +322,31 @@ constructed so this isn't missed silently — but that check only detects the
 Workers user agent, so Bun and Deno operators get no warning today. Don't rely
 on it; wire a durable store explicitly.
 
+### Concurrent settlements (`settlementSigners`)
+
+Every x402 and mpp-charge settlement is a Stellar transaction built on the next sequence number of the account that submits it, and Soroban takes one transaction per source account per ledger (about 5 seconds). By default that account is the payee, so a provider settles roughly one payment per ledger.
+
+Within one process, the adapters queue every submission per source account: x402 and mpp-charge settlements, mpp-session channel opens and closes, the `SessionReconciler` and the vault `session_settled` record all wait their turn on the account they submit from, across every middleware instance. Concurrent payments are therefore settled one after another, never refused for reusing a sequence number.
+
+To settle several payments in the same ledger, give the adapter extra signer accounts:
+
+```ts
+app.use(routedock({
+  // ...
+  payeeSecretKey: process.env.STELLAR_PAYEE_SECRET,
+  settlementSigners: process.env.STELLAR_SETTLEMENT_SIGNERS?.split(','),
+}))
+```
+
+- **What they do.** Signer accounts only submit the transaction and pay its fee. Payments still go to the manifest payee, `payTo` doesn't change, and the manifest is still signed by the payee key. The x402 payment requirements list every signer in `extra.facilitatorAddresses`.
+- **Funding.** Each signer needs enough XLM for the base reserve plus fees: at most 0.005 XLM per x402 settlement (`maxTransactionFeeStroops`), and whatever the charge transaction bids for mpp-charge. Signers need no USDC trustline.
+- **How many.** Each signer settles one payment per ledger, and holds its account until the transaction is confirmed (about one ledger). For a peak of N payments arriving within one ledger, create N signers. Requests beyond that queue, and they answer 503 only after waiting 30 seconds.
+- **Retries.** If a submission is refused because the sequence number was taken (another process using the same account), the payment is rebuilt on a fresh sequence number and retried. If it still can't be submitted, the response is `503` with `Retry-After`. Nothing reached the chain, so the client resends the same signed payment, which `RouteDockClient` does automatically. A payment that is really invalid still gets a 402.
+- **Validation.** Invalid or repeated signer keys fail at startup. The error names the position in the list, never the key.
+- **Mainnet with `facilitatorApiKey`.** The hosted OpenZeppelin facilitator settles x402 from its own accounts. `settlementSigners` then applies to mpp-charge only.
+
+**Workers and multiple processes.** The queue lives in memory, so separate processes and Cloudflare Workers isolates can't see each other's submissions. Several isolates can run at once, and each one picks among free signers at random, so give the provider enough signers that two isolates rarely take the same account in the same ledger: at least twice the number of isolates you expect to settle at the same moment. Accounts shared with other services (a wallet, a deploy script) can also take a sequence number unexpectedly. Keep signer accounts for settlement only. When a collision does happen, the retry and the 503 above recover the payment. In `apps/provider-a`, set the comma-separated list with `wrangler secret put STELLAR_SETTLEMENT_SIGNERS`.
+
 ### Session state (`sessionStore`)
 
 `sessionStore` backs the `mpp-session` channel store (voucher monotonicity
