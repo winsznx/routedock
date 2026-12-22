@@ -41,6 +41,11 @@ import { RouteDockManifestError } from '../errors.js'
 import { readSettleResult } from '../internal/settleResult.js'
 import { recordSessionSettlement } from './internal/vaultSettlement.js'
 import {
+  createVoucherReplayGuard,
+  type VoucherReplayGuard,
+  type VoucherReplayOptions,
+} from './internal/voucherReplay.js'
+import {
   resolveVaultSettlementConfig,
   type VaultSettlementConfig,
 } from '../internal/vaultConfig.js'
@@ -109,6 +114,12 @@ export interface RouteDockHonoOptions {
    * but the runtime may evict the isolate before it completes.
    */
   waitUntil?: (promise: Promise<unknown>) => void
+  /**
+   * Bounds for accepting a resend of an mpp-session voucher already verified
+   * (#833): the client resends the same voucher after a 5xx, 429 or dropped
+   * connection. Kept in `sessionStore`, so it survives a handler rebuild.
+   */
+  sessionReplay?: VoucherReplayOptions
 }
 
 function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
@@ -515,6 +526,8 @@ interface MppSessionHandlerState {
   handleDelete(c: DeleteContext): Promise<Response>
   /** Arm the connection-closed orphan guard (idempotent). */
   armAbortGuard(c: SignalContext): void
+  /** Recently verified vouchers a client may resend (#833). */
+  replay: VoucherReplayGuard
 }
 
 /** The last verified voucher: amount, its signature, and the payer it named. */
@@ -535,6 +548,13 @@ function createMppSessionHandlerState(
   const voucherRecordKey = `routedock:session:voucher:${sessionPricing.channelFactory}`
 
   const innerStore = opts.sessionStore ?? Store.memory()
+  // Next to the voucher record in the same store, so a rebuilt handler (a
+  // Durable Object restart) still accepts a resend of the last voucher.
+  const replay = createVoucherReplayGuard(
+    innerStore,
+    `routedock:session:replay:${sessionPricing.channelFactory}`,
+    opts.sessionReplay,
+  )
   // mppx's own cumulative entry for this channel — the highest voucher it has
   // verified, written through wrappedStore independently of routedock's
   // record. It is the only floor a handler with no record can read.
@@ -733,6 +753,7 @@ function createMppSessionHandlerState(
   })
 
   return {
+    replay,
     mppx,
 
     async handleDelete(c: DeleteContext): Promise<Response> {
@@ -833,6 +854,7 @@ function createMppSessionHandlerState(
         orphanFlagged = false
         record = null
         await innerStore.delete(voucherRecordKey)
+        await replay.clear()
         abortListenerArmed = false
 
         return c.json({ closeTxHash })
@@ -873,6 +895,23 @@ function createMppSessionHonoHandler(
         return await state.handleDelete(c as unknown as DeleteContext)
       }
 
+      // A byte-identical resend of a voucher this channel already verified
+      // (the client retrying after a 5xx, 429 or dropped connection) goes to
+      // the route again without re-verifying or committing it (#833). The
+      // WebSocket transport opens one connection per voucher stream and is
+      // left as it was.
+      const replayKey =
+        config.mode === 'mpp-session'
+          ? await state.replay.keyFor(c.req.header('authorization'), c.req.method, c.req.path)
+          : null
+      if (replayKey && (await state.replay.claim(replayKey))) {
+        logger('debug', `[${config.mode}] resent voucher accepted without re-verification`)
+        state.armAbortGuard(c as unknown as SignalContext)
+        await next()
+        await state.replay.settle(replayKey, c.res.status)
+        return
+      }
+
       const result = await (
         state.mppx as unknown as {
           channel: (o: { amount: string; description?: string }) => (
@@ -896,6 +935,7 @@ function createMppSessionHonoHandler(
       }
 
       state.armAbortGuard(c as unknown as SignalContext)
+      if (replayKey) await state.replay.remember(replayKey)
 
       // mpp-session-ws: the verified request is a WebSocket handshake, so hand
       // control to the app's upgrade route (it checks MPP_SESSION_WS_VERIFIED)
@@ -907,6 +947,7 @@ function createMppSessionHonoHandler(
       }
 
       await next()
+      if (replayKey) await state.replay.settle(replayKey, c.res.status)
     } catch (err) {
       if (err instanceof RouteDockManifestError) {
         throw err
@@ -1024,3 +1065,4 @@ export {
   type SessionReconcilerOptions,
   type ReconciliationStats,
 } from './SessionReconciler.js'
+export type { VoucherReplayOptions } from './internal/voucherReplay.js'

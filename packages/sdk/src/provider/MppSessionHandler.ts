@@ -19,6 +19,7 @@ import {
 import type { Method } from 'mppx'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { hexToBytes } from '../internal/encoding.js'
+import { createVoucherReplayGuard, type VoucherReplayOptions } from './internal/voucherReplay.js'
 
 /** Store shape extended with optional atomic update operation. */
 export type ChannelStore = MppxStore.Store & {
@@ -101,6 +102,11 @@ export interface MppSessionHandlerOptions {
    * `AGENT_VAULT_CONTRACT`/`AGENT_VAULT_CONTRACT_ID` env vars when unset.
    */
   vaultSettlement?: VaultSettlementConfig
+  /**
+   * Bounds for accepting a resend of a voucher already verified (#833): the
+   * client resends the same voucher after a 5xx, 429 or dropped connection.
+   */
+  sessionReplay?: VoucherReplayOptions
 }
 
 export function createMppSessionHandler(opts: MppSessionHandlerOptions): RequestHandler {
@@ -111,6 +117,11 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
   const voucherRecordKey = `routedock:session:voucher:${opts.channelFactory}`
 
   const innerStore = Store.memory()
+  const replayGuard = createVoucherReplayGuard(
+    innerStore,
+    `routedock:session:replay:${opts.channelFactory}`,
+    opts.sessionReplay,
+  )
 
   // The last voucher mppx actually verified — amount, its signature, and the
   // payer it named. Only `commit` (called after a successful verify) may set
@@ -367,7 +378,33 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
         orphanFlagged = false
         record = null
         await innerStore.delete(voucherRecordKey)
+        await replayGuard.clear()
         clearIdleTimer()
+        return
+      }
+
+      // A byte-identical resend of a voucher this channel already verified
+      // (the client retrying after a 5xx, 429 or dropped connection) goes to
+      // the route again without re-verifying or committing it (#833).
+      const endpoint =
+        (req.originalUrl ?? `${req.baseUrl ?? ''}${req.path ?? ''}`).split('?')[0] || '/'
+      const authorization = req.headers['authorization']
+      const replayKey = await replayGuard.keyFor(
+        typeof authorization === 'string' ? authorization : undefined,
+        req.method,
+        endpoint,
+      )
+      const trackResponse = (key: string) => {
+        res.on('finish', () => { void replayGuard.settle(key, res.statusCode) })
+        // Same disconnect guard as a first send: see below.
+        res.on('close', () => {
+          if (!res.writableFinished) void flagOrphan('connection-closed')
+        })
+      }
+      if (replayKey && (await replayGuard.claim(replayKey))) {
+        logger('debug', '[mpp-session] resent voucher accepted without re-verification')
+        trackResponse(replayKey)
+        next()
         return
       }
 
@@ -401,9 +438,14 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
       // armed per request. Listen on the response: `req` 'close' also fires on
       // normal completion (Node >= 16). Only a response cut off before it
       // finished counts as a disconnect.
-      res.on('close', () => {
-        if (!res.writableFinished) void flagOrphan('connection-closed')
-      })
+      if (replayKey) {
+        await replayGuard.remember(replayKey)
+        trackResponse(replayKey)
+      } else {
+        res.on('close', () => {
+          if (!res.writableFinished) void flagOrphan('connection-closed')
+        })
+      }
 
       next()
     } catch (err) {
