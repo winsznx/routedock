@@ -51,6 +51,27 @@ export const TX_CONFIRM_INTERVAL_MS = 1_000
 export const TX_CONFIRM_TIMEOUT_MS = 30_000
 
 /**
+ * Pull a human-readable reason out of a non-ok close response without throwing.
+ * Providers answer 409 with `{ error, message }`; anything else yields ''.
+ */
+async function readCloseErrorDetail(resp: Response): Promise<string> {
+  try {
+    const raw = await resp.text()
+    if (!raw) return ''
+    try {
+      const parsed = JSON.parse(raw) as { message?: unknown; error?: unknown }
+      if (typeof parsed.message === 'string' && parsed.message) return parsed.message
+      if (typeof parsed.error === 'string' && parsed.error) return parsed.error
+    } catch {
+      return raw.slice(0, 200)
+    }
+    return ''
+  } catch {
+    return ''
+  }
+}
+
+/**
  * Polls Soroban RPC server.getTransaction until the transaction succeeds, fails, or times out.
  * Returns the hash on SUCCESS, throws RouteDockDisputeError on FAILED or timeout.
  */
@@ -450,6 +471,11 @@ export class MppSessionClient {
     let timeoutId: ReturnType<typeof setTimeout> | undefined
     let closed = false
     let closePromise: Promise<SessionCloseResult> | null = null
+    // A close the provider answered with a terminal 409 (channel already closed
+    // on-chain, or a voucher the provider never verified). Retained so a
+    // retried close() rejects with the same reason instead of sending another
+    // DELETE at a channel that can never settle again (#819).
+    let closeTerminalError: Error | null = null
 
     const closeActiveSockets = (): void => {
       for (const teardown of activeSocketTeardowns) {
@@ -697,6 +723,8 @@ export class MppSessionClient {
         // promise so duplicate, concurrent, or post-auto-close calls never send
         // a second DELETE against an already-settled channel (#726).
         if (closePromise) return closePromise
+        // Terminal close failure: replay it rather than re-DELETE (#819).
+        if (closeTerminalError) return Promise.reject(closeTerminalError)
 
         const runClose = async (): Promise<SessionCloseResult> => {
           const { rpc: rpcMod, Contract, nativeToScVal, TransactionBuilder, BASE_FEE } =
@@ -785,6 +813,22 @@ export class MppSessionClient {
                   closeResp,
                 )
               }
+
+              // 409 Conflict is terminal, not retryable: the provider already
+              // considers this channel closed (or refuses the amount because a
+              // higher verified voucher exists). Surface the provider's reason
+              // and stop — retrying can never succeed (#819).
+              if (closeResp.status === 409) {
+                const detail = await readCloseErrorDetail(closeResp)
+                const err = new RouteDockChannelStateError(
+                  detail
+                    ? `Channel close rejected: ${detail}`
+                    : 'Channel close rejected: HTTP 409',
+                )
+                closeTerminalError = err
+                throw err
+              }
+
               throw new RouteDockChannelStateError(
                 `Channel close failed: HTTP ${closeResp.status}`,
               )
