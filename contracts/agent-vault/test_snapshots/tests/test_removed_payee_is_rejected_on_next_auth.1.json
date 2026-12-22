@@ -74,6 +74,40 @@
         {
           "contract_data": {
             "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M",
+            "key": {
+              "symbol": "ltspend"
+            },
+            "durability": "persistent"
+          }
+        },
+        [
+          {
+            "last_modified_ledger_seq": 0,
+            "data": {
+              "contract_data": {
+                "ext": "v0",
+                "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M",
+                "key": {
+                  "symbol": "ltspend"
+                },
+                "durability": "persistent",
+                "val": {
+                  "i128": {
+                    "hi": 0,
+                    "lo": 0
+                  }
+                }
+              }
+            },
+            "ext": "v0"
+          },
+          2000000
+        ]
+      ],
+      [
+        {
+          "contract_data": {
+            "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M",
             "key": "ledger_key_contract_instance",
             "durability": "persistent"
           }
@@ -107,14 +141,6 @@
                         },
                         "val": {
                           "bytes": "3b50b7256bdeaa8079890696b2b591b27b6e645fbce2b15279b279eafadc6bc7"
-                        }
-                      },
-                      {
-                        "key": {
-                          "symbol": "allwlist"
-                        },
-                        "val": {
-                          "map": []
                         }
                       },
                       {
@@ -157,13 +183,10 @@
                       },
                       {
                         "key": {
-                          "symbol": "ltspend"
+                          "symbol": "storv"
                         },
                         "val": {
-                          "i128": {
-                            "hi": 0,
-                            "lo": 0
-                          }
+                          "bool": true
                         }
                       }
                     ]

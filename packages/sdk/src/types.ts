@@ -14,6 +14,8 @@ export interface AssetConfig {
   asset: string
   /** Stellar Asset Contract (SAC) address for this payment asset */
   asset_contract: string
+  /** Optional Stellar issuer address (G...) for this payment asset when not a built-in asset (USDC or XLM) */
+  asset_issuer?: string
   /** Optional: restrict this asset to specific payment modes. If omitted, available for all modes. */
   modes?: PaymentMode[]
   /** Optional: restrict this asset to specific endpoints (by name). If omitted, available for all endpoints. */
@@ -127,6 +129,8 @@ export interface RouteDockManifest {
   asset: string
   /** Stellar Asset Contract (SAC) address for the payment asset */
   asset_contract: string
+  /** Optional Stellar issuer address (G...) for the payment asset when not a built-in asset (USDC or XLM) */
+  asset_issuer?: string
   /**
    * Payment assets accepted by this provider. Each asset can be scoped to specific
    * modes and endpoints. When present, assets[0] must match the root-level
@@ -332,6 +336,13 @@ export const DEFAULT_MAX_SESSION_DURATION_MS = 3_600_000
 
 /** Options accepted by client.openSession() */
 export interface SessionOptions {
+  /**
+   * Per-call trust anchor: the payee (G...) this one call expects, overriding
+   * the client-wide `expectedPayee`. Lets one agent bind each provider to its
+   * own registered payee (issue #729) and makes the payment itself, not just a
+   * preliminary check, refuse a manifest signed by another key.
+   */
+  expectedPayee?: string
   /**
    * Session payment mode. Defaults to 'mpp-session' (SSE-style one HTTP
    * request per voucher). Set to 'mpp-session-ws' to negotiate the channel
