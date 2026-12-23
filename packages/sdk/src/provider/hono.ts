@@ -26,8 +26,9 @@ import {
   withTypedChannelErrors,
   type ChannelVerifyCredential,
 } from './mppCompatibility.js'
+import { isChannelAlreadyClosedError } from './internal/channelErrors.js'
 import type { Method } from 'mppx'
-import { type ChannelStore, type OrphanedSessionInfo } from './MppSessionHandler.js'
+import { type ChannelStore, type OrphanedSessionInfo, type ResumedSessionInfo } from './MppSessionHandler.js'
 import { base64ToUtf8, hexToBytes } from './encoding.js'
 import {
   InMemorySeenTxStore,
@@ -80,6 +81,12 @@ export interface RouteDockHonoOptions {
    * close. Persist the session as `closing` for the SessionReconciler.
    */
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  /**
+   * Called once when a verified voucher arrives for a session previously
+   * flagged orphaned. Reset the session row from `closing` back to `open`
+   * here so the reconciler does not close a live channel.
+   */
+  onSessionResumed?: (channelId: string, info: ResumedSessionInfo) => Promise<void>
   /** Idle timeout (ms) after which an mpp-session is flagged orphaned. */
   idleTimeoutMs?: number
   /**
@@ -584,6 +591,7 @@ function createMppSessionHandlerState(
             payer?: string | null
             voucherCount?: number
             sessionOpened?: boolean
+            orphaned?: boolean
           }
         | undefined
       if (!stored || typeof stored.amount !== 'string' || typeof stored.signature !== 'string') {
@@ -597,6 +605,9 @@ function createMppSessionHandlerState(
         sessionOpened = stored.sessionOpened
       } else if (record !== null) {
         sessionOpened = true
+      }
+      if (stored.orphaned === true) {
+        orphanFlagged = true
       }
     } catch {
       // Corrupt or unreadable persisted record — proceed as though there is none.
@@ -626,6 +637,21 @@ function createMppSessionHandlerState(
     orphanFlagged = true
     abortListenerArmed = false
     clearIdleTimer()
+
+    if (record) {
+      try {
+        await innerStore.put(voucherRecordKey, {
+          amount: record.amount.toString(),
+          signature: record.signature,
+          payer: record.payer,
+          voucherCount,
+          sessionOpened: true,
+          orphaned: true,
+        })
+      } catch {
+        // best effort — in-memory orphanFlagged still drives this instance
+      }
+    }
 
     const cumulativeAmount = record ? (Number(record.amount) / 1e7).toFixed(7) : '0.0000000'
     if (opts.onOrphaned) {
@@ -677,7 +703,10 @@ function createMppSessionHandlerState(
     record = { amount, signature: payload.signature, payer }
 
     voucherCount++
-    // Voucher activity — this session is alive again.
+    // Voucher activity — this session is alive again. If it was previously
+    // flagged orphaned (persisted as `closing`), signal resume once so the
+    // provider app moves the row back to `open`.
+    const wasOrphaned = orphanFlagged
     settledCleanly = false
     orphanFlagged = false
     armIdleTimer()
@@ -691,6 +720,7 @@ function createMppSessionHandlerState(
       payer: record.payer,
       voucherCount,
       sessionOpened: true,
+      orphaned: false,
     })
 
     if (!wasOpened) {
@@ -702,6 +732,20 @@ function createMppSessionHandlerState(
             opts.onCallbackError?.(err, 'onSessionOpen')
           })
       }
+    }
+
+    if (wasOrphaned && opts.onSessionResumed) {
+      const humanAmount = (Number(record.amount) / 1e7).toFixed(7)
+      Promise.resolve()
+        .then(() => opts.onSessionResumed!(sessionPricing.channelFactory, {
+          cumulativeAmount: humanAmount,
+          lastSignature: record!.signature,
+          voucherCount,
+        }))
+        .catch((err) => {
+          logger('error', '[mpp-session] onSessionResumed callback error', { error: err })
+          opts.onCallbackError?.(err, 'onSessionResumed')
+        })
     }
 
     if (opts.onVoucher) {
@@ -779,13 +823,37 @@ function createMppSessionHandlerState(
           )
         }
 
-        const closeTxHash = await channelClose({
-          channel: sessionPricing.channelFactory,
-          amount: closeAmount,
-          signature: hexToBytes(closeSig),
-          feePayer: channelAuthorizer(payeeKeypair),
-          network: networkId,
-        })
+        let closeTxHash: string
+        try {
+          closeTxHash = await channelClose({
+            channel: sessionPricing.channelFactory,
+            amount: closeAmount,
+            signature: hexToBytes(closeSig),
+            feePayer: channelAuthorizer(payeeKeypair),
+            network: networkId,
+          })
+        } catch (err) {
+          if (isChannelAlreadyClosedError(err)) {
+            // Idempotent close: already settled on-chain. Reset local state
+            // and answer with a typed body instead of a 500.
+            settledCleanly = true
+            clearIdleTimer()
+            sessionOpened = false
+            voucherCount = 0
+            orphanFlagged = false
+            record = null
+            await innerStore.delete(voucherRecordKey)
+            abortListenerArmed = false
+            return c.json({
+              closeTxHash: null,
+              alreadyClosed: true,
+              closed: true,
+              status: 'closed',
+              message: 'channel already closed',
+            })
+          }
+          throw err
+        }
 
         // Clean close — suppress any orphan flagging for this session. Only
         // after the close broadcast succeeded: if channelClose throws, the

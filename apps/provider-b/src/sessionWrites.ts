@@ -12,6 +12,13 @@ export interface OrphanedSessionInfo {
   reason: 'connection-closed' | 'idle-timeout'
 }
 
+/** Mirrors the SDK's ResumedSessionInfo. */
+export interface ResumedSessionInfo {
+  cumulativeAmount: string
+  lastSignature: string
+  voucherCount: number
+}
+
 export interface SessionWritersConfig {
   payee: string
   network: string
@@ -28,6 +35,7 @@ export interface SessionWriters {
     signature: string,
   ) => Promise<void>
   onOrphaned: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  onSessionResumed: (channelId: string, info: ResumedSessionInfo) => Promise<void>
   onSettled: (txHash: string, totalPaid: string, mode: string, payer: string | null) => Promise<void>
 }
 
@@ -107,6 +115,24 @@ export function createSessionWriters(
         .eq('channel_id', channelId)
         .lt('cumulative_amount', info.cumulativeAmount)
       if (amountError) console.error('[supabase] orphan amount update failed:', amountError.message)
+    },
+
+    onSessionResumed: async (channelId, info) => {
+      if (!supabase) return
+      // Only a row that was flagged `closing` can resume. Rows already
+      // `closed` or `failed` (or still `open`) are never touched.
+      const { error } = await supabase
+        .from('sessions')
+        .update({ status: 'open' })
+        .eq('channel_id', channelId)
+        .eq('status', 'closing')
+      if (error) {
+        console.error('[supabase] session resume update failed:', error.message)
+      } else {
+        console.log(
+          `[supabase] session resumed: ${channelId} (${info.cumulativeAmount} USDC, ${info.voucherCount} vouchers)`,
+        )
+      }
     },
 
     onSettled: async (txHash, totalPaid, mode, payer) => {

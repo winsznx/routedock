@@ -34,6 +34,7 @@ const CHANNEL_CONTRACT = 'CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUC
 const BAD_SIGNATURE = 'bad-signature-sentinel'
 
 let closeCalls: Array<{ amount: bigint; signature: Buffer }> = []
+let nextCloseError: Error | null = null
 
 mock.module('@stellar/mpp/channel/server', {
   namedExports: {
@@ -50,6 +51,11 @@ mock.module('@stellar/mpp/channel/server', {
     },
     close: async (opts: { amount: bigint; signature: Buffer }) => {
       closeCalls.push({ amount: opts.amount, signature: opts.signature })
+      if (nextCloseError) {
+        const err = nextCloseError
+        nextCloseError = null
+        throw err
+      }
       return 'mock-close-tx-hash'
     },
     // Express calls `stellar.channel(...)`, not `stellar(...)` directly. On
@@ -173,8 +179,12 @@ const manifest: RouteDockManifest = {
 }
 
 type Orphan = { cumulativeAmount: string; voucherCount: number; reason: string }
+type Resumed = { cumulativeAmount: string; lastSignature: string; voucherCount: number }
 
-const providerOpts = (onOrphaned: (id: string, info: Orphan) => Promise<void>) =>
+const providerOpts = (
+  onOrphaned: (id: string, info: Orphan) => Promise<void>,
+  extra: Record<string, unknown> = {},
+) =>
   ({
     asset: 'USDC',
     assetContract: ASSET_CONTRACT,
@@ -186,11 +196,13 @@ const providerOpts = (onOrphaned: (id: string, info: Orphan) => Promise<void>) =
     modes: ['mpp-session'],
     pricing: { 'mpp-session': { rate: '0.0001', channelFactory: CHANNEL_CONTRACT } },
     onOrphaned,
+    ...extra,
   }) as never
 
 interface Harness {
   url: string
   orphans: Orphan[]
+  resumed: Resumed[]
   /** Resolves once the route handler has started a response that is held open. */
   held: Promise<void>
   /** Make the next /price response stay open after writing its first chunk. */
@@ -212,11 +224,15 @@ function holdState() {
   }
 }
 
-async function makeExpress(): Promise<Harness> {
+async function makeExpress(extra: Record<string, unknown> = {}): Promise<Harness> {
   const orphans: Orphan[] = []
+  const resumed: Resumed[] = []
   const hs = holdState()
   const app = express()
-  app.use(routedock(providerOpts(async (_id, info) => { orphans.push(info) })))
+  app.use(routedock(providerOpts(async (_id, info) => { orphans.push(info) }, {
+    onSessionResumed: async (_id: string, info: Resumed) => { resumed.push(info) },
+    ...extra,
+  })))
   app.get('/price', (_req: Request, res: ExpressResponse) => {
     if (hs.shouldHold()) {
       res.write('partial')
@@ -232,6 +248,7 @@ async function makeExpress(): Promise<Harness> {
   return {
     url: `http://127.0.0.1:${port}`,
     orphans,
+    resumed,
     get held() { return hs.getHeld() },
     holdNext: hs.holdNext,
     close: async () => {
@@ -242,11 +259,15 @@ async function makeExpress(): Promise<Harness> {
   }
 }
 
-async function makeFastify(): Promise<Harness> {
+async function makeFastify(extra: Record<string, unknown> = {}): Promise<Harness> {
   const orphans: Orphan[] = []
+  const resumed: Resumed[] = []
   const hs = holdState()
   const fastify = Fastify()
-  await fastify.register(routedockFastify(providerOpts(async (_id, info) => { orphans.push(info) })))
+  await fastify.register(routedockFastify(providerOpts(async (_id, info) => { orphans.push(info) }, {
+    onSessionResumed: async (_id: string, info: Resumed) => { resumed.push(info) },
+    ...extra,
+  })))
   fastify.get('/price', async (_request, reply) => {
     if (hs.shouldHold()) {
       reply.hijack()
@@ -261,6 +282,7 @@ async function makeFastify(): Promise<Harness> {
   return {
     url,
     orphans,
+    resumed,
     get held() { return hs.getHeld() },
     holdNext: hs.holdNext,
     close: async () => {
@@ -272,6 +294,14 @@ async function makeFastify(): Promise<Harness> {
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 100))
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const start = Date.now()
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out')
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
 
 for (const [name, make] of [['Express', makeExpress], ['Fastify', makeFastify]] as const) {
   describe(`${name} mpp-session orphan detection (#714)`, () => {
@@ -287,6 +317,72 @@ for (const [name, make] of [['Express', makeExpress], ['Fastify', makeFastify]] 
         }
         assert.deepEqual(h.orphans, [])
       } finally {
+        await h.close()
+      }
+    })
+
+    it('fires onSessionResumed once after an idle-timeout orphan flag, then stays quiet', async () => {
+      const h = await make({ idleTimeoutMs: 150 })
+      try {
+        const first = await fetch(`${h.url}/price`, {
+          headers: { authorization: buildVoucherHeader({ amount: '1000', signature: 'ab'.repeat(64) }) },
+        })
+        assert.equal(first.status, 200)
+        await first.text()
+
+        await waitFor(() => h.orphans.length === 1)
+        assert.equal(h.orphans[0]?.reason, 'idle-timeout')
+
+        const second = await fetch(`${h.url}/price`, {
+          headers: { authorization: buildVoucherHeader({ amount: '2000', signature: 'cd'.repeat(64) }) },
+        })
+        assert.equal(second.status, 200)
+        await second.text()
+        await waitFor(() => h.resumed.length === 1)
+        assert.equal(h.resumed[0]?.cumulativeAmount, '0.0002000')
+        assert.equal(h.resumed[0]?.voucherCount, 2)
+
+        const third = await fetch(`${h.url}/price`, {
+          headers: { authorization: buildVoucherHeader({ amount: '3000', signature: 'ef'.repeat(64) }) },
+        })
+        assert.equal(third.status, 200)
+        await third.text()
+        await new Promise((r) => setTimeout(r, 30))
+        assert.equal(h.resumed.length, 1, 'resume signal fires exactly once')
+      } finally {
+        await h.close()
+      }
+    })
+
+    it('answers an already-closed channel close idempotently instead of a 500', async () => {
+      const h = await make()
+      try {
+        const first = await fetch(`${h.url}/price`, {
+          headers: { authorization: buildVoucherHeader({ amount: '1000', signature: 'ab'.repeat(64) }) },
+        })
+        assert.equal(first.status, 200)
+        await first.text()
+
+        nextCloseError = new Error('channel has been closed')
+        const del = await fetch(`${h.url}/price`, {
+          method: 'DELETE',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ amount: '1000', signature: 'ab'.repeat(64) }),
+        })
+        assert.equal(del.status, 200)
+        const body = await del.json() as { alreadyClosed?: boolean; closed?: boolean; closeTxHash?: unknown }
+        assert.equal(body.alreadyClosed, true)
+        assert.equal(body.closed, true)
+        assert.equal(body.closeTxHash, null)
+
+        const again = await fetch(`${h.url}/price`, {
+          method: 'DELETE',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ amount: '1000', signature: 'ab'.repeat(64) }),
+        })
+        assert.equal(again.status, 200)
+      } finally {
+        nextCloseError = null
         await h.close()
       }
     })

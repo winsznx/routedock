@@ -178,6 +178,32 @@ describe('provider-b sessionWrites', () => {
     assert.equal(errors.length, 0)
   })
 
+  it('moves a resumed closing row back to open and never touches closed or failed rows', async () => {
+    const rows: Row[] = [
+      { channel_id: 'CCLOSING', status: 'closing', updated_at: '2026-01-01T00:00:00.000Z' },
+      { channel_id: 'CCLOSED', status: 'closed', updated_at: '2026-01-01T00:00:00.000Z' },
+      { channel_id: 'CFAILED', status: 'failed', updated_at: '2026-01-01T00:00:00.000Z' },
+      { channel_id: 'COPEN', status: 'open', updated_at: '2026-01-01T00:00:00.000Z' },
+    ]
+    const { client } = makeSupabaseMock(rows)
+    const writers = createSessionWriters(client, CONFIG)
+
+    await captureConsole(async () => {
+      for (const id of ['CCLOSING', 'CCLOSED', 'CFAILED', 'COPEN']) {
+        await writers.onSessionResumed(id, {
+          cumulativeAmount: '0.0003000',
+          lastSignature: 'dd',
+          voucherCount: 3,
+        })
+      }
+    })
+
+    assert.equal(rows[0]!['status'], 'open')
+    assert.equal(rows[1]!['status'], 'closed')
+    assert.equal(rows[2]!['status'], 'failed')
+    assert.equal(rows[3]!['status'], 'open')
+  })
+
   it('closes a closing row and leaves an already closed row untouched', async () => {
     const closingRow: Row = {
       channel_id: CHANNEL_ID,

@@ -14,6 +14,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { usdcToStroops } from '../internal/usdc.js'
 import { hexToBytes } from '../internal/encoding.js'
 import { channelAuthorizer, formatMppError } from './mppCompatibility.js'
+import { isChannelAlreadyClosedError } from './internal/channelErrors.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 
 type Network = 'testnet' | 'mainnet'
@@ -40,6 +41,14 @@ export interface SessionReconcilerOptions {
   channelClose?: ChannelCloseFn
   /** Failed close attempts before a row is moved to the terminal `failed` status. Default 5. */
   maxReconcileAttempts?: number
+  /**
+   * Only reconcile `closing` rows whose `updated_at` is older than this many
+   * milliseconds. A voucher write bumps `updated_at`, so a session resumed
+   * after being flagged orphaned is skipped instead of closed mid-stream.
+   * Defaults to {@link DEFAULT_MIN_RECONCILE_IDLE_MS} (10 minutes). Set 0 to
+   * disable the recency check.
+   */
+  minIdleMs?: number
 }
 
 export interface ReconciliationStats {
@@ -56,8 +65,8 @@ export interface ReconciliationStats {
 
 const DEFAULT_MAX_RECONCILE_ATTEMPTS = 5
 
-/** Matches the "channel already closed" wording mapped in mppCompatibility. */
-const ALREADY_CLOSED_PATTERN = /channel has been closed|channel is closed|already closed|finalized/i
+/** Default recency floor: above the largest sensible `idleTimeoutMs` (10 min). */
+export const DEFAULT_MIN_RECONCILE_IDLE_MS = 10 * 60_000
 
 export function decimalToStroops(amountStr: string): bigint {
   return usdcToStroops(amountStr)
@@ -80,20 +89,31 @@ export async function reconcileAbandonedSessions(
     errors: [],
   }
   const maxAttempts = opts.maxReconcileAttempts ?? DEFAULT_MAX_RECONCILE_ATTEMPTS
+  const minIdleMs = opts.minIdleMs ?? DEFAULT_MIN_RECONCILE_IDLE_MS
+  const cutoffMs = Date.now() - minIdleMs
+  const cutoffIso = new Date(cutoffMs).toISOString()
 
   const payeeKeypair = Keypair.fromSecret(opts.payeeSecretKey)
   const networkId = MPP_NETWORK[opts.network]
 
   try {
-    // Query for sessions in "closing" state with no settlement_tx_hash
-    const { data: closingSessions, error } = await opts.supabase
+    // Query for sessions in "closing" state with no settlement_tx_hash that
+    // have been idle at least minIdleMs. A live resumed session has a recent
+    // voucher write (updated_at bumped by trigger) and is skipped.
+    let query = opts.supabase
       .from('sessions')
-      .select('channel_id, channel_contract, cumulative_amount, last_signature, settlement_tx_hash, reconcile_attempts')
+      .select('channel_id, channel_contract, cumulative_amount, last_signature, settlement_tx_hash, reconcile_attempts, updated_at')
       .eq('status', 'closing')
       .eq('network', opts.network)
       .eq('payee', payeeKeypair.publicKey())
       .is('settlement_tx_hash', null)
       .not('last_signature', 'is', null)
+
+    if (minIdleMs > 0 && typeof (query as { lt?: unknown }).lt === 'function') {
+      query = query.lt('updated_at', cutoffIso)
+    }
+
+    const { data: closingSessions, error } = await query
       .order('updated_at', { ascending: true })
       .limit(100)
 
@@ -101,14 +121,21 @@ export async function reconcileAbandonedSessions(
       throw new Error(`Failed to query sessions: ${error.message}`)
     }
 
-    stats.orphanedCount = closingSessions?.length ?? 0
+    // Defensive in-memory filter: mocks/alternate clients may not apply `.lt`.
+    const eligibleSessions = (closingSessions ?? []).filter((session) => {
+      if (minIdleMs <= 0) return true
+      const updated = session.updated_at ? Date.parse(String(session.updated_at)) : NaN
+      return !Number.isFinite(updated) || updated <= cutoffMs
+    })
 
-    if (!closingSessions || closingSessions.length === 0) {
+    stats.orphanedCount = eligibleSessions.length
+
+    if (eligibleSessions.length === 0) {
       return stats
     }
 
     // Attempt to recover each session
-    for (const session of closingSessions) {
+    for (const session of eligibleSessions) {
       try {
         const {
           channel_id: sessionId,
@@ -166,7 +193,7 @@ export async function reconcileAbandonedSessions(
         // A lost status update (or a DELETE close) leaves the channel closed
         // on-chain while the row is still `closing`. Self-heal instead of
         // retrying a close that can never succeed.
-        if (ALREADY_CLOSED_PATTERN.test(reason)) {
+        if (isChannelAlreadyClosedError(err)) {
           const { error: closeError } = await opts.supabase
             .from('sessions')
             .update({

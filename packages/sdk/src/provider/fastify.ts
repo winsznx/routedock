@@ -8,7 +8,7 @@ import { createMppSessionHandler } from './MppSessionHandler.js'
 import { signManifest } from '../manifest/sign.js'
 import type { RouteDockManifest, PaymentMode } from '../types.js'
 import type { SeenTxStore } from './SeenTxStore.js'
-import type { OrphanedSessionInfo } from './MppSessionHandler.js'
+import type { OrphanedSessionInfo, ResumedSessionInfo } from './MppSessionHandler.js'
 import type { RouteDockLogger } from '../internal/logger.js'
 import type { VaultSettlementConfig } from '../internal/vaultConfig.js'
 
@@ -32,6 +32,12 @@ export interface RouteDockFastifyOptions {
   onVoucher?: (channelId: string, voucherIndex: number, cumulativeAmount: string, signature: string) => Promise<void>
   onCallbackError?: (err: unknown, cbName: string) => void
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  /**
+   * Called once when a verified voucher arrives for a session previously
+   * flagged orphaned. Reset the session row from `closing` back to `open`
+   * here so the reconciler does not close a live channel.
+   */
+  onSessionResumed?: (channelId: string, info: ResumedSessionInfo) => Promise<void>
   idleTimeoutMs?: number
   seenTxStore?: SeenTxStore
   /**
@@ -272,6 +278,7 @@ export function routedockFastify(opts: RouteDockFastifyOptions): FastifyPluginAs
           ...(opts.onVoucher ? { onVoucher: opts.onVoucher } : {}),
           ...(opts.onCallbackError ? { onCallbackError: opts.onCallbackError } : {}),
           ...(opts.onOrphaned ? { onOrphaned: opts.onOrphaned } : {}),
+          ...(opts.onSessionResumed ? { onSessionResumed: opts.onSessionResumed } : {}),
           ...(opts.idleTimeoutMs != null ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
           ...(opts.vaultSettlement ? { vaultSettlement: opts.vaultSettlement } : {}),

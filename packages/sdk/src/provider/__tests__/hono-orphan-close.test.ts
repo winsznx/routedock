@@ -20,6 +20,7 @@ const CHANNEL_CONTRACT = 'CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUC
 
 type WrappedStore = { put: (key: string, value: unknown) => Promise<void> }
 let capturedStore: WrappedStore | null = null
+let closeError: Error | null = new Error('rpc outage')
 
 mock.module('@stellar/mpp/channel/server', {
   namedExports: {
@@ -42,9 +43,10 @@ mock.module('@stellar/mpp/channel/server', {
         }
       },
     },
-    // channelClose broadcast always fails — RPC outage / bad sig / fee failure.
+    // channelClose broadcast fails by default — RPC outage / bad sig / fee failure.
     close: async () => {
-      throw new Error('rpc outage')
+      if (closeError) throw closeError
+      return 'mock-close-tx-hash'
     },
     // mppChannel: capture the wrapped store so the test can still reach it,
     // and return no methods (the orphan/close paths never use mppx methods).
@@ -156,5 +158,96 @@ describe('routedockHono — orphan recovery on failed channel close', () => {
       }),
     ])
     assert.equal(orphanInfo?.reason, 'idle-timeout')
+  })
+
+  it('fires onSessionResumed once when a voucher arrives after an idle-timeout orphan flag', async () => {
+    closeError = new Error('rpc outage')
+    const orphans: Array<{ reason: string }> = []
+    const resumed: Array<{ cumulativeAmount: string; lastSignature: string; voucherCount: number }> = []
+    const app = new Hono()
+    app.use(
+      '*',
+      routedockHono({
+        asset: 'USDC',
+        assetContract: ASSET_CONTRACT,
+        payee: payeeKeypair.publicKey(),
+        network: 'testnet',
+        payeeSecretKey: payeeKeypair.secret(),
+        commitmentPublicKey: commitKeypair.publicKey(),
+        manifest,
+        modes: ['mpp-session'],
+        pricing: { 'mpp-session': { rate: '0.0001', channelFactory: CHANNEL_CONTRACT } },
+        idleTimeoutMs: 60,
+        onOrphaned: async (_channelId, info) => { orphans.push(info) },
+        onSessionResumed: async (_channelId, info) => { resumed.push(info) },
+      }),
+    )
+    await app.request('/price')
+
+    assert.ok(capturedCommit)
+    await capturedCommit!({ payload: { amount: '1000', signature: 'aa' } })
+    await Promise.race([
+      (async () => {
+        const start = Date.now()
+        while (orphans.length === 0) {
+          if (Date.now() - start > 2000) throw new Error('orphan never fired')
+          await sleep(10)
+        }
+      })(),
+    ])
+    assert.equal(orphans[0]?.reason, 'idle-timeout')
+
+    await capturedCommit!({ payload: { amount: '2000', signature: 'bb' } })
+    const startResume = Date.now()
+    while (resumed.length === 0) {
+      if (Date.now() - startResume > 2000) assert.fail('onSessionResumed never fired')
+      await sleep(10)
+    }
+    assert.equal(resumed.length, 1)
+    assert.equal(resumed[0]?.cumulativeAmount, '0.0002000')
+    assert.equal(resumed[0]?.voucherCount, 2)
+
+    await capturedCommit!({ payload: { amount: '3000', signature: 'cc' } })
+    await sleep(20)
+    assert.equal(resumed.length, 1, 'resume signal fires exactly once')
+  })
+
+  it('returns a typed body for an already-closed channel close and repeats safely', async () => {
+    closeError = new Error('channel has been closed')
+    const app = new Hono()
+    app.use(
+      '*',
+      routedockHono({
+        asset: 'USDC',
+        assetContract: ASSET_CONTRACT,
+        payee: payeeKeypair.publicKey(),
+        network: 'testnet',
+        payeeSecretKey: payeeKeypair.secret(),
+        commitmentPublicKey: commitKeypair.publicKey(),
+        manifest,
+        modes: ['mpp-session'],
+        pricing: { 'mpp-session': { rate: '0.0001', channelFactory: CHANNEL_CONTRACT } },
+      }),
+    )
+    await app.request('/price')
+    await capturedCommit!({ payload: { amount: '1000000', signature: 'aa' } })
+
+    const del = await app.request('/price', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ amount: '1000000', signature: 'aa' }),
+    })
+    assert.equal(del.status, 200)
+    const body = await del.json() as { alreadyClosed?: boolean; closed?: boolean; closeTxHash?: unknown }
+    assert.equal(body.alreadyClosed, true)
+    assert.equal(body.closed, true)
+    assert.equal(body.closeTxHash, null)
+
+    const again = await app.request('/price', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ amount: '1000000', signature: 'aa' }),
+    })
+    assert.equal(again.status, 200)
   })
 })

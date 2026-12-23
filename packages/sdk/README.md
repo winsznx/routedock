@@ -423,9 +423,16 @@ are required together:
 
 `onOrphaned` writes the session row as `status: 'closing'` (the `sessions`
 table comes from migration `001_init.sql`) so the reconciler can find it.
+`onSessionResumed` fires once when the next verified voucher arrives for a
+session that was previously flagged orphaned. Move the row from `closing`
+back to `open` there — never touch `closed` or `failed` rows — so a live
+resumed session is not closed on-chain while the agent is still streaming.
 
 `idleTimeoutMs` has to be set explicitly. Without it no idle timer is armed,
 and an idle (as opposed to disconnected) session is never flagged orphaned.
+The reconciler's `minIdleMs` (default 10 minutes) skips `closing` rows whose
+`updated_at` is newer than that, so recent voucher writes keep a resumed
+session out of the reconciler's path.
 
 On Cloudflare Workers it doesn't help yet. The idle timer is a `setTimeout`
 inside the Durable Object, and Cloudflare evicts an idle object after roughly
@@ -457,8 +464,18 @@ app.use('*', routedockHono({
       .eq('channel_id', channelId)
       .lt('cumulative_amount', info.cumulativeAmount)
   },
+  onSessionResumed: async (channelId) => {
+    // Only a row flagged `closing` can resume; closed/failed rows stay put.
+    await supabase.from('sessions')
+      .update({ status: 'open' })
+      .eq('channel_id', channelId)
+      .eq('status', 'closing')
+  },
 }))
 ```
+
+The same `onSessionResumed` option is available on the Express `routedock()`
+and Fastify `routedockFastify()` middleware.
 
 Then schedule `reconcileAbandonedSessions` to actually settle those `closing`
 sessions with their latest voucher:
@@ -472,6 +489,8 @@ export default {
       supabase,
       network: 'testnet',
       payeeSecretKey: env.STELLAR_PAYEE_SECRET,
+      // Rows updated within this window are left alone (default 10 minutes).
+      minIdleMs: 10 * 60_000,
       onRecovered: async (channelId, txHash, totalPaid) => {
         console.log(`[reconcile] recovered ${channelId}: ${txHash} (${totalPaid} USDC)`)
       },

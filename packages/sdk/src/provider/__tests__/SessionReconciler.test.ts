@@ -25,6 +25,7 @@ type SelectQuery = {
   eq: (field: string, value: unknown) => SelectQuery
   is: (field: string, value: unknown) => SelectQuery
   not: (field: string, operator: string, value: unknown) => SelectQuery
+  lt: (field: string, value: unknown) => SelectQuery
   order: (field: string, options: { ascending: boolean }) => SelectQuery
   limit: (limit: number) => Promise<QueryResult>
 }
@@ -64,6 +65,11 @@ function makeSupabaseMock(rows: SessionRow[]) {
               record('not', field, operator, value)
               if (operator !== 'is') throw new Error(`unsupported operator: ${operator}`)
               filters.push((row) => (row[field] ?? null) !== value)
+              return query
+            },
+            lt: (field, value) => {
+              record('lt', field, value)
+              filters.push((row) => String(row[field] ?? '') < String(value))
               return query
             },
             order: (field, options) => {
@@ -304,6 +310,7 @@ test('reconcileAbandonedSessions moves a row to failed after the attempt limit a
     network: 'testnet' as const,
     payeeSecretKey: payeeKeypair.secret(),
     maxReconcileAttempts: 3,
+    minIdleMs: 0,
     channelClose: async () => {
       closeCalls++
       throw new Error('bad signature')
@@ -331,6 +338,7 @@ test('reconcileAbandonedSessions defaults the attempt limit to 5', async () => {
     supabase,
     network: 'testnet' as const,
     payeeSecretKey: payeeKeypair.secret(),
+    minIdleMs: 0,
     channelClose: async (): Promise<string> => {
       throw new Error('bad signature')
     },
@@ -378,6 +386,62 @@ test('100 dead rows no longer block a fresh recoverable row', async () => {
   assert.ok(attempted.includes('CFRESH'))
   assert.equal(second.recoveredCount, 1)
   assert.equal(store.find((row) => row.channel_id === 'CFRESH')?.status, 'closed')
+})
+
+test('reconcileAbandonedSessions skips a closing row updated more recently than minIdleMs', async () => {
+  const payeeKeypair = Keypair.random()
+  const recent = closingSession(payeeKeypair, {
+    channel_id: 'CRECENT',
+    channel_contract: 'CRECENT',
+    updated_at: new Date().toISOString(),
+  })
+  const old = closingSession(payeeKeypair, {
+    channel_id: 'COLD',
+    channel_contract: 'COLD',
+    updated_at: '2020-01-01T00:00:00.000Z',
+  })
+  const { supabase, calls } = makeSupabaseMock([recent, old])
+  const closedChannels: string[] = []
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    minIdleMs: 60_000,
+    channelClose: async ({ channel }) => {
+      closedChannels.push(channel)
+      return 'tx-hash'
+    },
+  })
+
+  assert.deepEqual(closedChannels, ['COLD'])
+  assert.equal(stats.orphanedCount, 1)
+  assert.equal(stats.recoveredCount, 1)
+  assert.ok(
+    calls.some((call) => call.method === 'lt' && call.args[0] === 'updated_at'),
+    'the query filters stale rows with minIdleMs',
+  )
+})
+
+test('reconcileAbandonedSessions skips all rows newer than minIdleMs without closing', async () => {
+  const payeeKeypair = Keypair.random()
+  const recent = closingSession(payeeKeypair, { updated_at: new Date().toISOString() })
+  const { supabase } = makeSupabaseMock([recent])
+  let closeCalls = 0
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    minIdleMs: 5 * 60_000,
+    channelClose: async () => {
+      closeCalls++
+      return 'tx-hash'
+    },
+  })
+
+  assert.equal(stats.orphanedCount, 0)
+  assert.equal(closeCalls, 0)
 })
 
 test('reconcileAbandonedSessions marks a row closed when the channel is already closed on-chain', async () => {
