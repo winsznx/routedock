@@ -369,6 +369,9 @@ importers:
       '@happy-dom/global-registrator':
         specifier: ^21.0.4
         version: 21.0.4
+      '@hono/node-server':
+        specifier: ^2.1.11
+        version: 2.1.11(hono@4.13.23)
       '@testing-library/dom':
         specifier: ^10.4.1
         version: 10.4.2
