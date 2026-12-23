@@ -288,6 +288,11 @@ export class RouteDockClient {
     this.session = new MppSessionClient(this.keypair, this.network, retryPolicy, undefined, this.logger)
   }
 
+  /** Custody mode the client was configured with — `wallet` when no vault is set. */
+  get custodyMode(): 'wallet' | VaultConfig['mode'] {
+    return this.vault?.mode ?? 'wallet'
+  }
+
   /** Fetch manifest and select mode — shared by pay() and estimateCost(). */
   private async _resolveManifest(
     url: string,
