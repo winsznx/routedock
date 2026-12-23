@@ -108,6 +108,24 @@ const defaultIo: NulthSchemeIo = {
 /** Upper bound for the provider-supplied maxTimeoutSeconds. */
 export const NULTH_MAX_TIMEOUT_SECONDS = 300
 
+/**
+ * Clamp a provider-supplied `maxTimeoutSeconds` to {@link NULTH_MAX_TIMEOUT_SECONDS}.
+ *
+ * Every scheme that builds an auth entry from provider requirements has to bound
+ * the validity window the provider asks for; the agent vault scheme used to sign
+ * whatever it was handed, so a lazy or hostile manifest could ask for a window of
+ * years (#814). A non-positive or fractional value is a malformed requirement and
+ * is rejected rather than silently coerced.
+ */
+export function clampMaxTimeoutSeconds(maxTimeoutSeconds: number): number {
+  if (!Number.isInteger(maxTimeoutSeconds) || maxTimeoutSeconds <= 0) {
+    throw new RangeError(
+      `maxTimeoutSeconds must be a positive integer, got ${maxTimeoutSeconds}`,
+    )
+  }
+  return Math.min(maxTimeoutSeconds, NULTH_MAX_TIMEOUT_SECONDS)
+}
+
 export class NulthStellarScheme implements SchemeNetworkClient {
   readonly scheme = 'exact'
 
@@ -135,7 +153,7 @@ export class NulthStellarScheme implements SchemeNetworkClient {
     }
 
     // A provider controls maxTimeoutSeconds; never let it stretch the auth validity window.
-    const clampedTimeout = Math.min(maxTimeoutSeconds, NULTH_MAX_TIMEOUT_SECONDS)
+    const clampedTimeout = clampMaxTimeoutSeconds(maxTimeoutSeconds)
     const maxLedger = await this.io.expirationLedger(network, clampedTimeout)
     const tx = await this.io.assemble({
       asset,
@@ -228,7 +246,12 @@ export class AgentVaultStellarScheme implements SchemeNetworkClient {
       throw new Error('Agent vault exact scheme requires areFeesSponsored to be true')
     }
 
-    const maxLedger = await this.io.expirationLedger(network, maxTimeoutSeconds)
+    // Same bound as NulthStellarScheme: the provider chooses maxTimeoutSeconds,
+    // so the vault signature window must be clamped too (#814).
+    const maxLedger = await this.io.expirationLedger(
+      network,
+      clampMaxTimeoutSeconds(maxTimeoutSeconds),
+    )
     const tx = await this.io.assemble({
       asset,
       from,

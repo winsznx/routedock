@@ -59,6 +59,7 @@ const {
   routedockDailyCap: ROUTEDOCK_DAILY_CAP,
   spendStorePath,
   registryAccounts,
+  vault,
 } = config
 
 // Initialize RouteDock client
@@ -68,6 +69,9 @@ const client = new RouteDockClient({
   commitmentSecret: COMMITMENT_SECRET,
   spendCap: { daily: ROUTEDOCK_DAILY_CAP, asset: 'USDC' },
   spendStore: new FileSpendStore(spendStorePath),
+  // Agent vault custody when the operator configured it (#814); otherwise the
+  // client signs with the wallet secret above.
+  ...(vault ? { vault } : {}),
 })
 
 // Initialize Supabase client for provider registry
