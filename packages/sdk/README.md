@@ -292,10 +292,23 @@ settle.
 Requires the `settlements` table from migration `003_settlement_idempotency`
 (see `supabase/migrations/003_settlement_idempotency.sql`; the follow-up
 migration `004_settlement_retention.sql` adds cleanup for old rows). The store
-needs two required methods, `get`/`set`, plus an optional `claimReplay`;
-`SupabaseSeenTxStore` also needs `006_settlement_replay_limit.sql`. The
+needs two required methods, `get`/`set`, plus optional `claimReplay`,
+`begin(key, ttlMs)` and `release(key)`; `SupabaseSeenTxStore` also needs
+`006_settlement_replay_limit.sql` and `010_settlement_claim.sql`. The
 idempotency key is scoped to the method, path, amount and payee, and a cached
-settlement is only replayed within a 60s window and a bounded number of times:
+settlement is only replayed within a 60s window and a bounded number of times.
+
+`begin`/`release` cover the window while a settlement is still in flight. The
+first request to arrive claims the key; a duplicate that arrives before the
+first finishes (for example, the client's retry ~250 ms after a dropped
+connection) waits for that settlement to complete and replays its response,
+instead of settling again and getting a 402. If the wait limit
+(`SETTLEMENT_WAIT_TIMEOUT_MS`, 5 s by default) passes first, the provider
+answers 503 with `Retry-After` so the client resends the same signed header. A
+claim left behind by a crashed process expires after `SETTLEMENT_CLAIM_TTL_MS`
+(2 min) and can be taken over, and a failed settlement releases its claim
+immediately. A custom store that implements only `get`/`set` keeps working as
+before, without concurrent-retry deduplication.
 
 ```ts
 import { createClient } from '@supabase/supabase-js'
