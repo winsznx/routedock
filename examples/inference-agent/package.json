@@ -9,11 +9,12 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
+    "@routedock/routedock": "workspace:*",
     "@stellar/stellar-sdk": "^14.6.1",
-    "hono": "^4.13.23",
-    "@routedock/routedock": "workspace:*"
+    "hono": "^4.13.23"
   },
   "devDependencies": {
+    "@types/node": "^20.0.0",
     "typescript": "^5.4.5"
   },
   "engines": {
