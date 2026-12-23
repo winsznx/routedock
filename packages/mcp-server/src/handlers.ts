@@ -332,6 +332,8 @@ export async function handlePayForData(
           mode: error.mode,
           amount: error.amount,
           tx_hash: error.txHash,
+          ...(error.status !== undefined ? { status: error.status } : {}),
+          ...(error.reason !== undefined ? { reason: error.reason } : {}),
           ...(error.contentType !== undefined ? { content_type: error.contentType } : {}),
         }, null, 2) }],
         isError: true,

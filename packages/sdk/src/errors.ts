@@ -195,7 +195,8 @@ export class RouteDockPaymentRejectedError extends RouteDockError {
 }
 
 /**
- * A paid request succeeded, but its response body could not be read.
+ * A paid request settled, but the provider response could not be delivered as
+ * a success: the body was unreadable, or the route returned a non-2xx status.
  * Payment must remain counted against spend caps and must not be retried.
  */
 export class RouteDockPaidResponseError extends RouteDockError {
@@ -204,10 +205,17 @@ export class RouteDockPaidResponseError extends RouteDockError {
   readonly amount: string
   readonly mode: PaymentResult['mode']
   readonly contentType?: string
+  /** HTTP status of the non-2xx paid response, when the error came from one. */
+  readonly status?: number
+  /** Bounded provider reason/error from a non-2xx paid response, if present. */
+  readonly reason?: string
 
   constructor(
     message: string,
-    payment: Pick<PaymentResult, 'txHash' | 'amount' | 'mode' | 'contentType'>,
+    payment: Pick<PaymentResult, 'txHash' | 'amount' | 'mode' | 'contentType'> & {
+      status?: number
+      reason?: string
+    },
     options: RouteDockErrorOptions = {},
   ) {
     super(message, 'PAID_RESPONSE', false, options)
@@ -216,6 +224,8 @@ export class RouteDockPaidResponseError extends RouteDockError {
     this.amount = payment.amount
     this.mode = payment.mode
     if (payment.contentType !== undefined) this.contentType = payment.contentType
+    if (payment.status !== undefined) this.status = payment.status
+    if (payment.reason !== undefined) this.reason = payment.reason
   }
 }
 
@@ -320,17 +330,10 @@ async function readBoundedText(response: Response, limit: number): Promise<strin
   return new TextDecoder().decode(bytes)
 }
 
-/**
- * Build a {@link RouteDockPaymentRejectedError} from a rejected paid response.
- * Reads the JSON body best-effort (a missing, non-JSON or oversized body just
- * means no `reason`; the provider is untrusted, so the read is bounded and the
- * fields are length-capped), and never throws.
- */
-export async function paymentRejectedError(
-  label: string,
-  status: number,
-  response: Response,
-): Promise<RouteDockPaymentRejectedError> {
+async function readRejectionDetails(response: Response): Promise<{
+  reason?: string
+  providerError?: string
+}> {
   let reason: string | undefined
   let providerError: string | undefined
   try {
@@ -344,15 +347,60 @@ export async function paymentRejectedError(
   } catch {
     // best effort only — keep the status-only message
   }
-  const detail = reason ?? providerError
+  return {
+    ...(reason !== undefined ? { reason } : {}),
+    ...(providerError !== undefined ? { providerError } : {}),
+  }
+}
+
+/**
+ * Build a {@link RouteDockPaymentRejectedError} from a rejected paid response.
+ * Reads the JSON body best-effort (a missing, non-JSON or oversized body just
+ * means no `reason`; the provider is untrusted, so the read is bounded and the
+ * fields are length-capped), and never throws.
+ */
+export async function paymentRejectedError(
+  label: string,
+  status: number,
+  response: Response,
+): Promise<RouteDockPaymentRejectedError> {
+  const details = await readRejectionDetails(response)
+  const detail = details.reason ?? details.providerError
   return new RouteDockPaymentRejectedError(
     `${label}: HTTP ${status}${detail ? ` — ${detail}` : ''}`,
     status,
+    details,
+  )
+}
+
+/**
+ * Build a non-retryable {@link RouteDockPaidResponseError} for a non-2xx paid
+ * response that carries valid settlement proof. The provider body is read once,
+ * bounded and best-effort for its reason; a read failure never hides the
+ * settlement.
+ */
+export async function paidResponseError(
+  label: string,
+  response: Response,
+  payment: Pick<PaymentResult, 'txHash' | 'amount' | 'mode' | 'contentType'>,
+): Promise<RouteDockPaidResponseError> {
+  const status = response.status
+  const details = await readRejectionDetails(response)
+  const detail = details.reason ?? details.providerError
+  return new RouteDockPaidResponseError(
+    `${label}: the payment settled, but the provider returned HTTP ${status}` +
+      `${detail ? ` — ${detail}` : ''}. Do not retry this payment.`,
     {
-      ...(reason !== undefined ? { reason } : {}),
-      ...(providerError !== undefined ? { providerError } : {}),
+      ...payment,
+      status,
+      ...(detail !== undefined ? { reason: detail } : {}),
     },
   )
+}
+
+/** True when a rejected paid response says the payment header was already used. */
+export function isAlreadyUsedRejection(error: Pick<RouteDockPaymentRejectedError, 'status' | 'reason' | 'providerError'>): boolean {
+  return error.status === 402 && /payment already used/i.test(error.providerError ?? error.reason ?? '')
 }
 
 /** Wrap a low-level fetch failure; preserves existing RouteDockErrors. */

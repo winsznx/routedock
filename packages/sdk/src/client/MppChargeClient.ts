@@ -5,8 +5,11 @@ import { Receipt } from 'mppx'
 import type { RouteDockManifest, PaymentResult, PaymentRequest } from '../types.js'
 import {
   RouteDockManifestError,
+  RouteDockPaidResponseError,
   RouteDockPolicyRejectError,
   httpStatusToError,
+  isAlreadyUsedRejection,
+  paidResponseError,
   paymentRejectedError,
   wrapMppError,
 } from '../errors.js'
@@ -88,6 +91,17 @@ export class MppChargeClient {
       }
 
       if (!response.ok) {
+        // A Payment-Receipt on a non-2xx response proves the charge already
+        // settled; keep the spend and surface a non-retryable paid error (#809).
+        const settledTxHash = readSettlementHash(response)
+        if (settledTxHash !== null) {
+          throw await paidResponseError('MPP charge payment', response, {
+            txHash: settledTxHash,
+            mode: 'mpp-charge',
+            amount: signedAmount ?? pricing.amount,
+          })
+        }
+
         if (response.status >= 500 || response.status === 429 || response.status === 503) {
           throw httpStatusToError(
             `MPP charge failed: HTTP ${response.status}`,
@@ -95,7 +109,20 @@ export class MppChargeClient {
             response,
           )
         }
-        throw await paymentRejectedError('MPP charge failed', response.status, response)
+        const rejection = await paymentRejectedError('MPP charge failed', response.status, response)
+        if (isAlreadyUsedRejection(rejection)) {
+          throw new RouteDockPaidResponseError(
+            'MPP charge payment: the provider reports this payment was already used; it settled earlier in this request. Do not retry this payment.',
+            {
+              txHash: null,
+              mode: 'mpp-charge',
+              amount: signedAmount ?? pricing.amount,
+              status: response.status,
+              reason: rejection.providerError ?? rejection.reason ?? 'Payment already used',
+            },
+          )
+        }
+        throw rejection
       }
 
       const txHash = readSettlementHash(response)
@@ -120,7 +147,11 @@ export class MppChargeClient {
 
 function readSettlementHash(response: Response): string | null {
   try {
-    return Receipt.fromResponse(response).reference
+    const receipt = Receipt.fromResponse(response)
+    if (receipt.status !== undefined && receipt.status !== 'success') return null
+    return typeof receipt.reference === 'string' && receipt.reference.length > 0
+      ? receipt.reference
+      : null
   } catch {
     return null
   }

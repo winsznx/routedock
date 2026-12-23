@@ -7,9 +7,12 @@ import {
 import type { RouteDockManifest, PaymentResult, PaymentRequest } from '../types.js'
 import {
   RouteDockManifestError,
+  RouteDockPaidResponseError,
   RouteDockPolicyRejectError,
   RouteDockSignatureError,
   httpStatusToError,
+  isAlreadyUsedRejection,
+  paidResponseError,
   paymentRejectedError,
   wrapFetchError,
 } from '../errors.js'
@@ -231,6 +234,19 @@ export class X402Client {
       this.logger?.('debug', '[x402] paid request response', { status: response.status })
 
       if (!response.ok) {
+        // Settlement proof is attached before the route runs, so a non-2xx
+        // response to a signed request can still have moved funds. Treat a
+        // confirmed settlement as paid (non-retryable) instead of rolling it
+        // back as an unpaid failure (#809).
+        const settledTxHash = readX402SettlementHash(response)
+        if (settledTxHash !== null) {
+          throw await paidResponseError('x402 payment', response, {
+            txHash: settledTxHash,
+            mode: 'x402',
+            amount: signedAmount,
+          })
+        }
+
         if (response.status >= 500 || response.status === 429 || response.status === 503) {
           throw httpStatusToError(
             `x402 payment failed: HTTP ${response.status}`,
@@ -238,7 +254,22 @@ export class X402Client {
             response,
           )
         }
-        throw await paymentRejectedError('x402 payment failed', response.status, response)
+        const rejection = await paymentRejectedError('x402 payment failed', response.status, response)
+        if (isAlreadyUsedRejection(rejection)) {
+          // The provider's idempotency store says this exact header already
+          // settled earlier in this pay() call — spend stays counted.
+          throw new RouteDockPaidResponseError(
+            'x402 payment: the provider reports this payment was already used; it settled earlier in this request. Do not retry this payment.',
+            {
+              txHash: null,
+              mode: 'x402',
+              amount: signedAmount,
+              status: response.status,
+              reason: rejection.providerError ?? rejection.reason ?? 'Payment already used',
+            },
+          )
+        }
+        throw rejection
       }
 
       return response
@@ -275,5 +306,17 @@ export class X402Client {
       txHash, mode: 'x402', amount: signedAmount,
     })
     return { ...body, txHash, mode: 'x402', amount: signedAmount, timestamp: Date.now() }
+  }
+}
+
+/** Read a confirmed x402 settlement transaction hash from any response. */
+function readX402SettlementHash(response: Response): string | null {
+  const responseHeader = response.headers.get('X-Payment-Response')
+  if (!responseHeader) return null
+  try {
+    const outcome = readSettleResult(decodePaymentResponseHeader(responseHeader))
+    return outcome.ok ? outcome.txHash : null
+  } catch {
+    return null
   }
 }
