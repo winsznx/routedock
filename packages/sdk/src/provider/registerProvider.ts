@@ -94,9 +94,10 @@ export async function registerProvider(
   const digest = bytesToHex(manifestDigest(manifest))
   const now = new Date()
 
+  const log = resolveLogger(logger)
   const { data: existing, error: readError } = await supabase
     .from('providers')
-    .select('manifest_digest, last_seen_at')
+    .select('manifest_digest, last_seen_at, verified, payee, network')
     .eq('base_url', normalizedBaseUrl)
     .maybeSingle()
 
@@ -115,6 +116,24 @@ export async function registerProvider(
       throw new Error(`Failed to register provider in Supabase: ${touchError.message}`)
     }
     return
+  }
+
+  // Migration 010 resets `verified` to false when a non-admin write changes a
+  // verified provider's payee, base_url, network or manifest. Warn the caller
+  // so an operator knows the row now needs re-verification.
+  if (existing && existing.verified === true) {
+    const payeeChanged =
+      typeof existing.payee === 'string' && existing.payee !== manifest.payee
+    const networkChanged =
+      typeof existing.network === 'string' && existing.network !== manifest.network
+    log(
+      'warn',
+      `[routedock] registerProvider: updating verified provider ${normalizedBaseUrl} ` +
+        'changes its identity/configuration and will drop verified to false. ' +
+        (payeeChanged ? `Payee changes from ${String(existing.payee)} to ${manifest.payee}. ` : '') +
+        (networkChanged ? `Network changes from ${String(existing.network)} to ${manifest.network}. ` : '') +
+        'An operator must re-verify this provider.',
+    )
   }
 
   // `verified` and `first_registered_at` are deliberately absent: an insert

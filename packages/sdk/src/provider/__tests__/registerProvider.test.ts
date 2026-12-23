@@ -55,7 +55,13 @@ describe('registerProvider', () => {
 
   type Call = { op: 'select' | 'upsert' | 'update'; payload?: Record<string, unknown>; options?: Record<string, unknown> }
 
-  function recordingSupabase(existing: { manifest_digest: string | null; last_seen_at: string } | null) {
+  function recordingSupabase(existing: {
+    manifest_digest: string | null
+    last_seen_at: string
+    verified?: boolean
+    payee?: string
+    network?: string
+  } | null) {
     const calls: Call[] = []
     const client = {
       from(table: string) {
@@ -175,6 +181,47 @@ describe('registerProvider', () => {
     const changed = recordingSupabase({ manifest_digest: 'old-digest', last_seen_at: new Date().toISOString() })
     await registerProvider({ supabase: changed.client, manifest: signed, baseUrl: 'https://api.test' })
     assert.equal(changed.writes().map((c) => c.op).join(), 'upsert')
+  })
+
+  it('warns when a payee change will drop a verified provider to unverified', async () => {
+    const rotated = Keypair.random()
+    const rotatedManifest = { ...rawManifest, payee: rotated.publicKey() }
+    const signed = signManifest(rotatedManifest, rotated.secret())
+    const warnings: string[] = []
+    const logger = (level: string, message: string) => { if (level === 'warn') warnings.push(message) }
+    const { client, writes } = recordingSupabase({
+      manifest_digest: 'old-digest',
+      last_seen_at: new Date().toISOString(),
+      verified: true,
+      payee,
+      network: 'testnet',
+    })
+
+    await registerProvider({ supabase: client, manifest: signed, baseUrl: 'https://api.test', logger })
+
+    assert.equal(writes().map((c) => c.op).join(), 'upsert')
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0]!, /verified/i)
+    assert.match(warnings[0]!, /payee changes/i)
+    assert.match(warnings[0]!, /re-verify/i)
+  })
+
+  it('does not warn when the provider row is not verified', async () => {
+    const rotated = Keypair.random()
+    const rotatedManifest = { ...rawManifest, payee: rotated.publicKey() }
+    const signed = signManifest(rotatedManifest, rotated.secret())
+    const warnings: string[] = []
+    const logger = (level: string, message: string) => { if (level === 'warn') warnings.push(message) }
+    const { client } = recordingSupabase({
+      manifest_digest: 'old-digest',
+      last_seen_at: new Date().toISOString(),
+      verified: false,
+      payee,
+      network: 'testnet',
+    })
+
+    await registerProvider({ supabase: client, manifest: signed, baseUrl: 'https://api.test', logger })
+    assert.equal(warnings.length, 0)
   })
 
   it('supports positional arguments overload', async () => {

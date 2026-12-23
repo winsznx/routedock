@@ -34,6 +34,10 @@ jobs:
           fetch-depth: 0
       - name: Apply migrations and seed
         run: bash scripts/check-migrations.sh
+      - name: Install pgTAP in the Postgres service
+        run: docker exec ${{ job.services.postgres.id }} sh -c "apt-get update -qq && apt-get install -y -qq postgresql-15-pgtap"
+      - name: Run pgTAP tests
+        run: bash scripts/check-pgtap.sh
       - name: Show publication tables
         run: psql "$DATABASE_URL" -c "select tablename from pg_publication_tables where pubname='supabase_realtime' order by tablename;"
       - name: Re-apply migrations added by this change
