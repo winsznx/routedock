@@ -128,12 +128,55 @@ function originKey(baseUrl: string): string {
   }
 }
 
+export type RegistrySourceHealth = 'ok' | 'unconfigured' | `error: ${string}`
+
+export interface RegistryHealth {
+  supabase: RegistrySourceHealth
+  onchain: RegistrySourceHealth
+  degraded: boolean
+}
+
+export type OriginLookupResult =
+  | { status: 'listed'; record: ProviderRecord }
+  | { status: 'unlisted' }
+  | { status: 'unavailable'; reason: string }
+
+/** Escape special LIKE/ILIKE pattern characters for PostgREST. */
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&')
+}
+
+function errorDetail(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (error && typeof error === 'object' && 'message' in error) {
+    const msg = (error as { message: unknown }).message
+    if (typeof msg === 'string' && msg.length > 0) return msg
+  }
+  return String(error)
+}
+
+function mapSupabaseRow(r: SupabaseProviderRow): ProviderRecord {
+  return {
+    name: r.name,
+    description: r.description ?? undefined,
+    base_url: r.base_url,
+    modes: r.modes,
+    tags: r.tags,
+    network: r.network,
+    payee: r.payee,
+    assets: manifestAssets(r.manifest),
+    source: 'supabase' as const,
+    verified: r.verified === true,
+  }
+}
+
 export class ProviderRegistry {
   private readonly supabase: SupabaseClient | undefined
   private readonly onChain: OnChainRegistry
   private readonly network: 'testnet' | 'mainnet'
   private readonly logger: RouteDockLogger
   private readonly limit: number
+  private lastHealth: RegistryHealth
 
   constructor(config: ProviderRegistryConfig) {
     if (config.limit !== undefined && (!Number.isInteger(config.limit) || config.limit < 1)) {
@@ -148,6 +191,16 @@ export class ProviderRegistry {
       knownAccounts: config.onChain.knownAccounts,
       ...(config.onChain.timeoutMs !== undefined ? { timeoutMs: config.onChain.timeoutMs } : {}),
     })
+    this.lastHealth = {
+      supabase: this.supabase ? 'ok' : 'unconfigured',
+      onchain: config.onChain.knownAccounts.length > 0 ? 'ok' : 'unconfigured',
+      degraded: false,
+    }
+  }
+
+  /** Return the health observed during the most recent registry query. */
+  getHealth(): RegistryHealth {
+    return { ...this.lastHealth }
   }
 
   /**
@@ -159,23 +212,84 @@ export class ProviderRegistry {
    */
   async listProviders(options: ListProvidersOptions = {}): Promise<ProviderRecord[]> {
     const tags = options.tags?.filter(Boolean) ?? []
-    const [supabaseProviders, onChainAll] = await Promise.all([
+    const [supabaseOutcome, onChainOutcome] = await Promise.all([
       this.trySupabase(options.includeUnverified === true, tags),
       this.tryOnChain(),
     ])
+    this.recordHealth(supabaseOutcome.health, onChainOutcome.health)
     const onChainProviders =
-      tags.length === 0 ? onChainAll : onChainAll.filter((r) => r.tags.some((t) => tags.includes(t)))
+      tags.length === 0
+        ? onChainOutcome.records
+        : onChainOutcome.records.filter((r) => r.tags.some((t) => tags.includes(t)))
 
     const merged = new Map<string, ProviderRecord>()
-    for (const record of [...supabaseProviders, ...onChainProviders]) {
+    for (const record of [...supabaseOutcome.records, ...onChainProviders]) {
       const key = originKey(record.base_url)
       if (!merged.has(key)) merged.set(key, record)
     }
     return [...merged.values()]
   }
 
-  private async trySupabase(includeUnverified: boolean, tags: string[]): Promise<ProviderRecord[]> {
-    if (!this.supabase) return []
+  /**
+   * Look up a verified provider record by URL/origin without the `listProviders`
+   * row cap, distinguishing a definitive miss (`unlisted`) from a source error
+   * or timeout (`unavailable`).
+   */
+  async findByOrigin(originOrUrl: string): Promise<OriginLookupResult> {
+    let targetOrigin: string
+    try {
+      targetOrigin = new URL(originOrUrl).origin.toLowerCase()
+    } catch {
+      return { status: 'unlisted' }
+    }
+
+    const [supabaseOutcome, onChainOutcome] = await Promise.all([
+      this.querySupabaseByOrigin(targetOrigin),
+      this.tryOnChain(),
+    ])
+    this.recordHealth(supabaseOutcome.health, onChainOutcome.health)
+
+    const supabaseMatch = supabaseOutcome.records.find(
+      (r) => r.verified && originKey(r.base_url) === targetOrigin,
+    )
+    if (supabaseMatch) {
+      return { status: 'listed', record: supabaseMatch }
+    }
+
+    const onChainMatch = onChainOutcome.records.find(
+      (r) => r.verified && originKey(r.base_url) === targetOrigin,
+    )
+    if (onChainMatch) {
+      return { status: 'listed', record: onChainMatch }
+    }
+
+    const reasons: string[] = []
+    if (supabaseOutcome.health.startsWith('error:')) {
+      reasons.push(`supabase (${supabaseOutcome.health.slice('error: '.length)})`)
+    }
+    if (onChainOutcome.health.startsWith('error:')) {
+      reasons.push(`on-chain (${onChainOutcome.health.slice('error: '.length)})`)
+    }
+    if (reasons.length > 0) {
+      return { status: 'unavailable', reason: reasons.join('; ') }
+    }
+
+    return { status: 'unlisted' }
+  }
+
+  private recordHealth(supabase: RegistrySourceHealth, onchain: RegistrySourceHealth): void {
+    this.lastHealth = {
+      supabase,
+      onchain,
+      degraded: supabase.startsWith('error:') || onchain.startsWith('error:'),
+    }
+  }
+
+  private async trySupabase(
+    includeUnverified: boolean,
+    tags: string[],
+  ): Promise<{ records: ProviderRecord[]; health: RegistrySourceHealth }> {
+    if (!this.supabase) return { records: [], health: 'unconfigured' }
     try {
       let query = this.supabase.from('providers').select('*')
       if (!includeUnverified) query = query.eq('verified', true)
@@ -188,31 +302,60 @@ export class ProviderRegistry {
 
       if (error) {
         this.logger('warn', '[ProviderRegistry] Supabase provider query failed', { error })
-        return []
+        return { records: [], health: `error: ${errorDetail(error)}` }
       }
-      if (!data || data.length === 0) return []
+      if (!data || data.length === 0) return { records: [], health: 'ok' }
 
-      return (data as unknown as SupabaseProviderRow[]).map((r) => ({
-        name: r.name,
-        description: r.description ?? undefined,
-        base_url: r.base_url,
-        modes: r.modes,
-        tags: r.tags,
-        network: r.network,
-        payee: r.payee,
-        assets: manifestAssets(r.manifest),
-        source: 'supabase' as const,
-        verified: r.verified === true,
-      }))
+      return {
+        records: (data as unknown as SupabaseProviderRow[]).map(mapSupabaseRow),
+        health: 'ok',
+      }
     } catch (error) {
       this.logger('warn', '[ProviderRegistry] Supabase provider query threw', { error })
-      return []
+      return { records: [], health: `error: ${errorDetail(error)}` }
     }
   }
 
-  private async tryOnChain(): Promise<ProviderRecord[]> {
-    const providers = await this.onChain.listProviders()
-    return providers.map((p) => ({
+  private async querySupabaseByOrigin(
+    targetOrigin: string,
+  ): Promise<{ records: ProviderRecord[]; health: RegistrySourceHealth }> {
+    if (!this.supabase) return { records: [], health: 'unconfigured' }
+    try {
+      let query = this.supabase
+        .from('providers')
+        .select('*')
+        .eq('verified', true)
+        .eq('network', this.network)
+
+      const maybeFilterable = query as unknown as {
+        ilike?: (column: string, pattern: string) => typeof query
+      }
+      if (typeof maybeFilterable.ilike === 'function') {
+        query = maybeFilterable.ilike('base_url', `${escapeLike(targetOrigin)}%`)
+      } else {
+        query = query.eq('base_url', targetOrigin)
+      }
+
+      const { data, error } = await query
+      if (error) {
+        this.logger('warn', '[ProviderRegistry] Supabase origin lookup failed', { error })
+        return { records: [], health: `error: ${errorDetail(error)}` }
+      }
+      if (!data || data.length === 0) return { records: [], health: 'ok' }
+
+      return {
+        records: (data as unknown as SupabaseProviderRow[]).map(mapSupabaseRow),
+        health: 'ok',
+      }
+    } catch (error) {
+      this.logger('warn', '[ProviderRegistry] Supabase origin lookup threw', { error })
+      return { records: [], health: `error: ${errorDetail(error)}` }
+    }
+  }
+
+  private async tryOnChain(): Promise<{ records: ProviderRecord[]; health: RegistrySourceHealth }> {
+    const { providers, errors } = await this.onChain.listProvidersWithStatus()
+    const records = providers.map((p) => ({
       name: `On-chain provider (${p.account.slice(0, 8)}...)`,
       description: `Provider registered on Stellar account ${p.account}`,
       base_url: p.endpoint,
@@ -223,6 +366,13 @@ export class ProviderRegistry {
       source: 'onchain' as const,
       verified: true,
     }))
+    const health: RegistrySourceHealth =
+      this.onChain.accountCount === 0
+        ? 'unconfigured'
+        : errors.length > 0
+          ? `error: ${errors.map((e) => `${e.account}: ${e.reason}`).join('; ')}`
+          : 'ok'
+    return { records, health }
   }
 
   /**

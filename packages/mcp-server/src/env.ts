@@ -18,6 +18,8 @@ export interface McpEnvConfig {
   spendStorePath: string
   /** Stellar accounts whose `routedock_endpoint` data entry lists a provider on-chain. */
   registryAccounts: string[]
+  /** Allow unbound payments when configured registry lookup is unavailable (default false). */
+  registryFailOpen?: boolean
 }
 
 export interface ParseEnvOptions {
@@ -99,6 +101,8 @@ export function parseEnv(
     }
   }
 
+  const registryFailOpen = env.ROUTEDOCK_REGISTRY_FAIL_OPEN === 'true'
+
   return {
     stellarSecret,
     stellarNetwork,
@@ -108,5 +112,6 @@ export function parseEnv(
     routedockDailyCap,
     spendStorePath,
     registryAccounts,
+    ...(registryFailOpen ? { registryFailOpen: true } : {}),
   }
 }
