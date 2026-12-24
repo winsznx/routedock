@@ -495,7 +495,69 @@ interface DeleteContext {
   json: (data: unknown, status?: number) => Response
 }
 interface SignalContext {
-  req: { raw: { signal?: AbortSignal } }
+  req: { raw: { signal?: AbortSignal; method: string } }
+  env?: unknown
+}
+
+/** Abort listener scoped to one verified request. */
+interface AbortGuard {
+  /** Call once the downstream handler has produced `c.res`. */
+  trackResponse(c: { res: Response }): void
+  /** Stop listening: this request can no longer flag the session. */
+  detach(): void
+}
+
+/** The parts of Node's `ServerResponse` the abort guard reads. */
+interface NodeOutgoing {
+  writableFinished: boolean
+  once(event: 'finish', listener: () => void): unknown
+  off(event: 'finish', listener: () => void): unknown
+}
+
+/** `@hono/node-server` exposes the Node response as `c.env.outgoing`. */
+function nodeOutgoing(env: unknown): NodeOutgoing | undefined {
+  const outgoing = (env as { outgoing?: Partial<NodeOutgoing> } | undefined)?.outgoing
+  return typeof outgoing?.writableFinished === 'boolean' &&
+    typeof outgoing.once === 'function' &&
+    typeof outgoing.off === 'function'
+    ? (outgoing as NodeOutgoing)
+    : undefined
+}
+
+/**
+ * Pass `body` through unchanged, calling `onSettled` once the source has been
+ * read to the end (or has failed on the server side). A consumer `cancel` is
+ * deliberately not treated as settled: that is a disconnect, and the abort
+ * listener must still be attached when the signal fires.
+ */
+function trackBody(
+  body: ReadableStream<Uint8Array>,
+  onSettled: () => void,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader()
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read()
+          if (done) {
+            onSettled()
+            controller.close()
+          } else {
+            controller.enqueue(value)
+          }
+        } catch (err) {
+          onSettled()
+          controller.error(err)
+        }
+      },
+      cancel(reason) {
+        return reader.cancel(reason)
+      },
+    },
+    // No read-ahead, so "read to the end" reflects what the runtime consumed.
+    { highWaterMark: 0 },
+  )
 }
 
 /**
@@ -510,8 +572,8 @@ interface MppSessionHandlerState {
   mppx: unknown
   /** Handle a DELETE channel-close request; returns the HTTP response. */
   handleDelete(c: DeleteContext): Promise<Response>
-  /** Arm the connection-closed orphan guard (idempotent). */
-  armAbortGuard(c: SignalContext): void
+  /** Arm the connection-closed orphan guard for this request only. */
+  armAbortGuard(c: SignalContext): AbortGuard
 }
 
 /** The last verified voucher: amount, its signature, and the payer it named. */
@@ -545,7 +607,6 @@ function createMppSessionHandlerState(
   let orphanFlagged = false
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let settledCleanly = false
-  let abortListenerArmed = false
 
   function clearIdleTimer(): void {
     if (idleTimer) {
@@ -621,7 +682,6 @@ function createMppSessionHandlerState(
     await loadPersistedRecord()
     if (!sessionOpened || settledCleanly || orphanFlagged) return
     orphanFlagged = true
-    abortListenerArmed = false
     clearIdleTimer()
 
     const cumulativeAmount = record ? (Number(record.amount) / 1e7).toFixed(7) : '0.0000000'
@@ -830,7 +890,6 @@ function createMppSessionHandlerState(
         orphanFlagged = false
         record = null
         await innerStore.delete(voucherRecordKey)
-        abortListenerArmed = false
 
         return c.json({ closeTxHash })
       }
@@ -838,19 +897,55 @@ function createMppSessionHandlerState(
       return c.json({ closeTxHash: null, message: 'no vouchers received' })
     },
 
-    armAbortGuard(c: SignalContext): void {
+    armAbortGuard(c: SignalContext): AbortGuard {
       // Payment verified. The Workers/edge runtime exposes connection teardown
       // via the request's AbortSignal — use it (in place of Node's
-      // `req.on('close')`) so a client crash mid-session flags the channel for
+      // `res.on('close')`) so a client crash mid-session flags the channel for
       // the reconciler instead of leaking state.
+      //
+      // Every voucher is its own request, so each one gets its own listener,
+      // removed once its response has finished. Only an abort that cuts off an
+      // in-flight response may flag the session.
       const signal = c.req.raw.signal
-      if (signal && !abortListenerArmed) {
-        abortListenerArmed = true
-        signal.addEventListener(
-          'abort',
-          () => { void flagOrphan('connection-closed') },
-          { once: true },
-        )
+      if (!signal) return { trackResponse: () => {}, detach: () => {} }
+      const outgoing = nodeOutgoing(c.env)
+
+      function detach(): void {
+        signal!.removeEventListener('abort', onAbort)
+        outgoing?.off('finish', detach)
+      }
+      function onAbort(): void {
+        detach()
+        // Same check as the Express/Fastify adapters: a fully written response
+        // was not cut off.
+        if (outgoing?.writableFinished) return
+        void flagOrphan('connection-closed')
+      }
+
+      // An already-aborted signal never fires again (the client dropped while
+      // the voucher was being verified).
+      if (signal.aborted) {
+        onAbort()
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true })
+        outgoing?.once('finish', detach)
+      }
+
+      return {
+        detach,
+        trackResponse(ctx) {
+          // On Node the 'finish' event above is authoritative.
+          if (outgoing) return
+          const res = ctx.res
+          // Nothing left to send. A 101 must also never be rebuilt, and Hono
+          // discards a HEAD body without reading it.
+          if (!res.body || res.status === 101 || c.req.raw.method === 'HEAD') {
+            detach()
+            return
+          }
+          // Elsewhere the only completion signal is the body being consumed.
+          ctx.res = new Response(trackBody(res.body, detach), res)
+        },
       }
     },
   }
@@ -864,6 +959,7 @@ function createMppSessionHonoHandler(
   const sessionPricing = opts.pricing[config.mode]!
   const logger = resolveLogger(opts.logger)
   return async (c, next) => {
+    let guard: AbortGuard | undefined
     try {
       if (c.req.method === 'DELETE') {
         // `await` so a rejected close is caught below rather than escaping.
@@ -892,7 +988,7 @@ function createMppSessionHonoHandler(
         return new Response(await challenge.text(), { status: 402, headers })
       }
 
-      state.armAbortGuard(c as unknown as SignalContext)
+      guard = state.armAbortGuard(c as unknown as SignalContext)
 
       // mpp-session-ws: the verified request is a WebSocket handshake, so hand
       // control to the app's upgrade route (it checks MPP_SESSION_WS_VERIFIED)
@@ -900,11 +996,15 @@ function createMppSessionHonoHandler(
       if (config.mode === 'mpp-session-ws' && isWebSocketUpgradeRequest(c)) {
         c.set(MPP_SESSION_WS_VERIFIED, true)
         await next()
+        guard.trackResponse(c)
         return
       }
 
       await next()
+      guard.trackResponse(c)
     } catch (err) {
+      // A server-side failure is not a client disconnect.
+      guard?.detach()
       if (err instanceof RouteDockManifestError) {
         throw err
       }
