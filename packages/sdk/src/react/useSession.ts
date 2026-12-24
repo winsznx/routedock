@@ -15,6 +15,7 @@ export interface UseSessionResult {
   status: SessionStatus
   vouchers: number
   cumulative: string
+  resumedCumulative: string
   error: Error | null
   open: () => Promise<SessionHandle | null>
   close: () => Promise<SessionCloseResult | null>
@@ -50,6 +51,7 @@ export function useSession(url: string, options?: SessionOptions): UseSessionRes
   const [status, setStatus] = useState<SessionStatus>('idle')
   const [vouchers, setVouchers] = useState(0)
   const [cumulative, setCumulative] = useState('0')
+  const [resumedCumulative, setResumedCumulative] = useState('0')
   const [error, setError] = useState<Error | null>(null)
   const mountedRef = useRef(true)
   const sessionRef = useRef<SessionHandle | null>(null)
@@ -132,10 +134,12 @@ export function useSession(url: string, options?: SessionOptions): UseSessionRes
       unsubscribeRef.current = [unsubTimeout, unsubClosed, unsubCloseFailed]
 
       if (mountedRef.current) {
+        const initialStats = s.stats()
         setSession(s)
         setStatus('open')
-        setVouchers(0)
-        setCumulative('0')
+        setVouchers(initialStats.vouchersIssued)
+        setCumulative(initialStats.currentCumulative)
+        setResumedCumulative(initialStats.resumedCumulative ?? '0')
       }
       return s
     } catch (err) {
@@ -207,5 +211,5 @@ export function useSession(url: string, options?: SessionOptions): UseSessionRes
     }
   }, [clearSubscriptions])
 
-  return { session, status, vouchers, cumulative, error, open, close, stream, refreshStats }
+  return { session, status, vouchers, cumulative, resumedCumulative, error, open, close, stream, refreshStats }
 }
