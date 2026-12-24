@@ -25,6 +25,8 @@ export interface McpEnvConfig {
    * the wallet key.
    */
   vault?: AgentVaultConfig | undefined
+  /** Allow unbound payments when configured registry lookup is unavailable (default false). */
+  registryFailOpen?: boolean
 }
 
 export interface ParseEnvOptions {
@@ -107,6 +109,7 @@ export function parseEnv(
   }
 
   const vault = parseAgentVaultConfig(env)
+  const registryFailOpen = env.ROUTEDOCK_REGISTRY_FAIL_OPEN === 'true'
 
   return {
     stellarSecret,
@@ -148,6 +151,7 @@ export function parseAgentVaultConfig(env: NodeJS.ProcessEnv): AgentVaultConfig 
     throw new Error(
       'Invalid ROUTEDOCK_VAULT_CONTRACT: expected a Soroban contract address (C... strkey)',
     )
+    ...(registryFailOpen ? { registryFailOpen: true } : {}),
   }
   if (!agentSecret.startsWith('S') || !StrKey.isValidEd25519SecretSeed(agentSecret)) {
     throw new Error(

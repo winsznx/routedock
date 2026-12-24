@@ -60,6 +60,7 @@ const {
   spendStorePath,
   registryAccounts,
   vault,
+  registryFailOpen,
 } = config
 
 // Initialize RouteDock client
@@ -108,6 +109,7 @@ const deps: HandlerDeps = {
   openSessions,
   supabase: supabase as HandlerDeps['supabase'],
   registry,
+  ...(registryFailOpen ? { registryFailOpen: true } : {}),
   stellarSecret: STELLAR_SECRET,
   stellarNetwork: STELLAR_NETWORK,
 }
