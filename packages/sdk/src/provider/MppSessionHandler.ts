@@ -1,7 +1,7 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express'
 import { Keypair } from '@stellar/stellar-sdk'
 import { stellar, close as channelClose, Store } from '@stellar/mpp/channel/server'
-import { Mppx, Request as MppxRequest } from 'mppx/server'
+import { Mppx } from 'mppx/server'
 import { Store as MppxStore } from 'mppx'
 import type { RouteDockManifest } from '../types.js'
 import { recordSessionSettlement } from './internal/vaultSettlement.js'
@@ -20,6 +20,7 @@ import { isChannelAlreadyClosedError } from './internal/channelErrors.js'
 import type { Method } from 'mppx'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { hexToBytes } from '../internal/encoding.js'
+import { readJsonBodyOnce, toBodylessFetchRequest } from './internal/nodeFetchRequest.js'
 
 /** Store shape extended with optional atomic update operation. */
 export type ChannelStore = MppxStore.Store & {
@@ -354,7 +355,7 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     try {
       if (req.method === 'DELETE') {
         await loadPersistedRecord()
-        const body = req.body as { amount?: string; signature?: string } | undefined
+        const body = (await readJsonBodyOnce(req)) as { amount?: string; signature?: string } | undefined
         const bodyAmount = body?.amount ? BigInt(body.amount) : 0n
         const recordAmount = record?.amount ?? 0n
         let closeAmount: bigint
@@ -452,7 +453,8 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
         return
       }
 
-      const fetchReq = MppxRequest.fromNodeListener(req, res)
+      // Never hand mppx the live body stream: the route's parser still needs it.
+      const fetchReq = toBodylessFetchRequest(req, res)
 
       const result = await (mppx as unknown as {
         channel: (o: { amount: string; description?: string }) =>
