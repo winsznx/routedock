@@ -110,7 +110,7 @@ server does not surface mainnet providers the agent cannot pay. `limit` is an in
 **Use case:** Discover providers by capability, find services for specific needs
 
 **Returns:** `count`, the `network` and `limit` the query used, a `truncated` flag (true when the row cap
-was reached, so more providers may exist), and each provider's `name`, `description`, `base_url`, `modes`,
+was reached, so more providers may exist), optional `registry` health (`{ supabase, onchain, degraded }`), and each provider's `name`, `description`, `base_url`, `modes`,
 `tags`, `verified`, and the assets it accepts — `assets` from the provider manifest plus `asset` for its
 primary one. The registry's full `manifest` JSONB is never returned.
 
@@ -128,7 +128,7 @@ Show how much of the server's daily spend cap (`ROUTEDOCK_DAILY_CAP`) has been u
 
 **Use case:** Plan a series of paid calls without discovering the cap when one of them fails
 
-**Returns:** `asset`, `daily`, `spentToday`, `remainingToday`, `day` (UTC) and, when per-endpoint caps are configured, `endpoints` as `{ cap, spent }` per origin. Spend counts as soon as a payment is reserved, so a payment in flight is included and a failed one is not. `daily` and `remainingToday` are `null` when no cap is configured.
+**Returns:** `asset`, `daily`, `spentToday`, `remainingToday`, `day` (UTC), optional `registry` health (`{ supabase, onchain, degraded }`) when a provider registry is configured, and, when per-endpoint caps are configured, `endpoints` as `{ cap, spent }` per origin. Spend counts as soon as a payment is reserved, so a payment in flight is included and a failed one is not. `daily` and `remainingToday` are `null` when no cap is configured.
 
 ### Tool annotations
 
@@ -210,7 +210,8 @@ All tools return structured error responses:
   Any other value will cause the server to exit immediately with an error naming the allowed values.
 - `ROUTEDOCK_DAILY_CAP`: Required - Maximum daily spend in USDC to prevent unbounded spending (e.g. `"10"`).
 - `COMMITMENT_SECRET`: Optional - Wallet secret for opening payment channels in session mode.
-- `ROUTEDOCK_REGISTRY_ACCOUNTS`: Optional - Comma-separated Stellar public keys of accounts that registered providers on-chain (`routedock_endpoint` data entry). `list_providers` merges them with Supabase, so it works with only this set. For verified listed providers, `pay_for_data` and `open_session` bind the payment to the registered payee and reject a manifest not signed by it.
+- `ROUTEDOCK_REGISTRY_ACCOUNTS`: Optional - Comma-separated Stellar public keys of accounts that registered providers on-chain (`routedock_endpoint` data entry). `list_providers` merges them with Supabase, so it works with only this set. For verified listed providers, `pay_for_data` and `open_session` bind the payment to the registered payee and reject a manifest not signed by it; if the configured registry errors or times out without finding a verified listing, payments fail closed unless `ROUTEDOCK_REGISTRY_FAIL_OPEN=true`.
+- `ROUTEDOCK_REGISTRY_FAIL_OPEN`: Optional - Set to `"true"` to allow unbound payments in `pay_for_data` and `open_session` when a configured registry source is unavailable (errors or times out). Defaults to `"false"` (fail closed).
 - `SUPABASE_URL`: Optional - Supabase project URL for the provider registry.
 - `SUPABASE_KEY`: Optional - Supabase anon key for the provider registry (use anon key, not service-role key).
 - `ROUTEDOCK_SPEND_STORE_PATH`: Optional - Custom path for the spend tracking file (defaults to `<home>/.routedock/spend.json`). A leading `~` is expanded to the home directory and the path is resolved to an absolute one, so it does not depend on the working directory the server was started from (`.env` files do not expand `~` themselves). The file keeps a separate daily total per network, wallet and asset, so sharing it with the example agent (testnet) does not mix their caps.

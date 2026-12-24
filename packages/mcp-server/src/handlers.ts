@@ -19,6 +19,7 @@ import type {
   AssetConfig,
   PaymentRequest,
   ProviderRegistry,
+  OriginLookupResult,
 } from '@routedock/routedock'
 import { RouteDockPaidResponseError, RouteDockPolicyRejectError, usdcToStroops } from '@routedock/routedock'
 // Canonical network constants (issue #578): the server keeps one copy of the
@@ -82,9 +83,11 @@ export interface SupabaseQueryBuilder {
 
 /**
  * The slice of `ProviderRegistry` the handlers use. `listProviders` merges the
- * Supabase and on-chain sources.
+ * Supabase and on-chain sources, `findByOrigin` provides tri-state payee
+ * lookups without the listing row limit, and `getHealth` reports source status.
  */
-export type RegistryDep = Pick<ProviderRegistry, 'listProviders'>
+export type RegistryDep = Pick<ProviderRegistry, 'listProviders'> &
+  Partial<Pick<ProviderRegistry, 'findByOrigin' | 'getHealth'>>
 
 /** All external dependencies required by the handlers.  Inject fakes in tests. */
 export interface HandlerDeps {
@@ -105,6 +108,11 @@ export interface HandlerDeps {
    * URL whose origin is listed. Null/omitted keeps the Supabase-only listing.
    */
   registry?: RegistryDep | null
+  /**
+   * When true, pay_for_data and open_session allow unbound payments if a
+   * configured registry returns `unavailable`. Default false (fail closed).
+   */
+  registryFailOpen?: boolean
   /** Raw Stellar secret key — used by check_balance to derive the public key. */
   stellarSecret: string
   /** 'testnet' | 'mainnet' — controls which Horizon endpoint is queried. */
@@ -216,56 +224,112 @@ function buildPaymentRequest(args: {
   return { request }
 }
 
-/** How long a registry lookup is reused by payment calls (and shared by concurrent ones). */
+/** How long a definitive registry lookup is reused by payment calls (and shared by concurrent ones). */
 const REGISTRY_CACHE_TTL_MS = 30_000
-const registryCache = new WeakMap<
-  object,
-  { at: number; records: Promise<Awaited<ReturnType<RegistryDep['listProviders']>>> }
->()
+type OriginCacheEntry = { at: number; promise: Promise<OriginLookupResult> }
+const registryOriginCache = new WeakMap<object, Map<string, OriginCacheEntry>>()
 
-function cachedRegistryRecords(registry: RegistryDep) {
-  const hit = registryCache.get(registry)
-  if (hit && Date.now() - hit.at < REGISTRY_CACHE_TTL_MS) return hit.records
-  const records = registry.listProviders()
-  registryCache.set(registry, { at: Date.now(), records })
-  // A failed lookup must not be cached.
-  records.catch(() => {
-    if (registryCache.get(registry)?.records === records) registryCache.delete(registry)
-  })
-  return records
+function cachedOriginLookup(registry: RegistryDep, origin: string): Promise<OriginLookupResult> {
+  let originMap = registryOriginCache.get(registry)
+  if (!originMap) {
+    originMap = new Map()
+    registryOriginCache.set(registry, originMap)
+  }
+
+  const hit = originMap.get(origin)
+  if (hit && Date.now() - hit.at < REGISTRY_CACHE_TTL_MS) return hit.promise
+
+  const rawPromise =
+    typeof registry.findByOrigin === 'function'
+      ? registry.findByOrigin(origin)
+      : registry.listProviders().then((records): OriginLookupResult => {
+          const record = records.find((r) => {
+            if (!r.verified) return false
+            try {
+              return new URL(r.base_url).origin.toLowerCase() === origin
+            } catch {
+              return false
+            }
+          })
+          return record ? { status: 'listed', record } : { status: 'unlisted' }
+        })
+
+  let entry: OriginCacheEntry
+  const promise = rawPromise.then(
+    (res) => {
+      // Unavailable lookups must not be cached so the next call retries immediately.
+      if (res.status === 'unavailable' && originMap.get(origin) === entry) {
+        originMap.delete(origin)
+      }
+      return res
+    },
+    (error) => {
+      if (originMap.get(origin) === entry) {
+        originMap.delete(origin)
+      }
+      throw error
+    },
+  )
+
+  entry = { at: Date.now(), promise }
+  originMap.set(origin, entry)
+  return promise
 }
 
+type PayeeResolution = { expectedPayee?: string } | { error: string }
+
 /**
- * The registered payee for `url`, when its origin belongs to a verified
+ * Resolve the registered payee for `url` when its origin belongs to a verified
  * registry-listed provider. It is passed to the client as a per-call
  * `expectedPayee`, so the manifest the payment itself fetches must be signed by
  * that key: a manifest signed by a different key is rejected with
  * `RouteDockSignatureError` before any estimate, payment or signature, even if
- * the provider serves different manifests to different requests. Unverified
- * (self-asserted) payees are not trust anchors, and URLs the registry does not
- * list are left to the client's normal checks.
+ * the provider serves different manifests to different requests.
+ *
+ * When the registry is unavailable (error or timeout), fails closed with an
+ * error unless `deps.registryFailOpen` is true. Unverified (self-asserted)
+ * payees are not trust anchors, and definitively unlisted URLs are left to
+ * the client's normal checks.
  */
-async function registeredPayeeFor(url: string, deps: HandlerDeps): Promise<string | undefined> {
+async function registeredPayeeFor(url: string, deps: HandlerDeps): Promise<PayeeResolution> {
   const { registry } = deps
-  if (!registry) return undefined
+  if (!registry) return {}
 
   let origin: string
   try {
     origin = new URL(url).origin.toLowerCase()
   } catch {
-    return undefined // the client rejects an invalid URL itself
+    return {} // the client rejects an invalid URL itself
   }
 
-  const records = await cachedRegistryRecords(registry)
-  const record = records.find((r) => {
-    if (!r.verified) return false
-    try {
-      return new URL(r.base_url).origin.toLowerCase() === origin
-    } catch {
-      return false
-    }
-  })
-  return record?.payee
+  let lookup: OriginLookupResult
+  try {
+    lookup = await cachedOriginLookup(registry, origin)
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    lookup = { status: 'unavailable', reason }
+  }
+
+  if (lookup.status === 'listed') {
+    return lookup.record.verified ? { expectedPayee: lookup.record.payee } : {}
+  }
+
+  if (lookup.status === 'unlisted') {
+    return {}
+  }
+
+  if (deps.registryFailOpen === true) {
+    console.error(
+      `[routedock-mcp] Registry lookup unavailable for ${origin}; proceeding unbound because ROUTEDOCK_REGISTRY_FAIL_OPEN=true: ${lookup.reason}`,
+    )
+    return {}
+  }
+
+  return {
+    error:
+      `Provider registry lookup unavailable for ${origin}: ${lookup.reason}. ` +
+      `Refusing unbound payment to protect payee binding (set ROUTEDOCK_REGISTRY_FAIL_OPEN=true to allow unbound fallback).`,
+  }
 }
 
 /** Parse a decimal USDC string to stroops, or null when it is not one. */
@@ -308,12 +372,14 @@ export async function handlePayForData(
   if ('error' in built) return err(built.error)
 
   // Bind the payment itself to the registered payee of a verified listed origin.
-  const expectedPayee = await registeredPayeeFor(url, deps)
+  const payeeCheck = await registeredPayeeFor(url, deps)
+  if ('error' in payeeCheck) return err(payeeCheck.error)
+
   const modeOptions = {
     maxAmount: max_amount,
     ...(preferred_mode && { forceMode: preferred_mode }),
     ...(built.request && { request: built.request }),
-    ...(expectedPayee && { expectedPayee }),
+    ...(payeeCheck.expectedPayee && { expectedPayee: payeeCheck.expectedPayee }),
   }
 
   let result: PaymentResult
@@ -452,7 +518,8 @@ export async function handleOpenSession(
     return err('COMMITMENT_SECRET environment variable is required for session mode')
   }
 
-  const expectedPayee = await registeredPayeeFor(url, deps)
+  const payeeCheck = await registeredPayeeFor(url, deps)
+  if ('error' in payeeCheck) return err(payeeCheck.error)
 
   const parsed = new URL(url)
   const origin = parsed.origin
@@ -493,7 +560,10 @@ export async function handleOpenSession(
     endpointUrl = resolution.url
   }
 
-  const session = await client.openSession(endpointUrl, expectedPayee ? { expectedPayee } : undefined)
+  const session = await client.openSession(
+    endpointUrl,
+    payeeCheck.expectedPayee ? { expectedPayee: payeeCheck.expectedPayee } : undefined,
+  )
   openSessions.set(session.channelId, session)
 
   return ok({
@@ -843,6 +913,7 @@ export async function handleListProviders(
       network: effectiveNetwork,
       limit: rowLimit,
       truncated: all.length > rowLimit,
+      ...(registry.getHealth ? { registry: registry.getHealth() } : {}),
       providers: rows.map((r) => {
         const assets = r.assets ?? []
         return {
@@ -978,5 +1049,9 @@ export async function handleQuoteProvider(
 /** Report today's spend against the configured caps. Never pays. */
 export async function handleGetSpendStatus(deps: HandlerDeps): Promise<ToolResult> {
   const status = await deps.client.getSpendStatus()
-  return ok({ success: true, ...status })
+  return ok({
+    success: true,
+    ...status,
+    ...(deps.registry?.getHealth ? { registry: deps.registry.getHealth() } : {}),
+  })
 }
