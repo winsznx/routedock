@@ -196,6 +196,27 @@ const client = new RouteDockClient({
   `vault_session_expired` (`#3`), `vault_daily_cap_exceeded` (`#4`),
   `vault_payee_not_allowed` (`#5`) or `vault_frozen` (`#9`).
 
+**Which facilitators accept agent-vault payments.** The vault's `__check_auth`
+publishes a `payment_authorized` event next to the asset's `transfer`, so the
+simulation of a vault payment carries one event that is not a transfer.
+
+| Facilitator | Vault payer (`C...`) |
+| --- | --- |
+| RouteDock local facilitator (testnet, or mainnet without `facilitatorApiKey`) | Accepted. Events emitted by the payer contract itself are ignored. Everything else is checked as before: exactly one `transfer`, emitted by the asset contract, with the expected from, to and amount. An event from any third contract is refused. |
+| `@x402/stellar` `ExactStellarScheme` used directly | Refused: `invalid_exact_stellar_payload_event_not_transfer`. |
+| OpenZeppelin hosted facilitator (`https://channels.openzeppelin.com/x402`, used on mainnet when `facilitatorApiKey` is set) | Refused: `invalid_exact_stellar_payload_event_not_transfer`. Its verifier refuses any non-transfer contract event (`relayer-plugin-x402-facilitator`, `src/stellar/utils.ts`, checked at commit `310480b`, 2026-11-03). |
+
+A mainnet provider that wants to take vault payments has to leave
+`facilitatorApiKey` unset, so the local facilitator settles with the payee key.
+
+Fee limit: the local facilitator pays up to 50,000 stroops for a `G...` payer
+(the upstream default, unchanged) and up to 1,000,000 stroops (0.1 XLM) for a
+contract payer. Using mainnet's fee settings, a typical vault payment costs about
+30,000 stroops. About once a month (every ~500,000 ledgers), one payment also
+extends the vault instance's and the payee allowlist entry's TTL, and that
+payment costs about 330,000 stroops. The 1,000,000 limit leaves room for rent
+to rise as network state grows.
+
 ## Provider Usage
 
 ```ts

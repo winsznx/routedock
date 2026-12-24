@@ -1,7 +1,6 @@
 import { assertProviderConfig } from './internal/assertProviderConfig.js'
 import type { MiddlewareHandler } from 'hono'
 import { Keypair } from '@stellar/stellar-sdk'
-import { ExactStellarScheme as ExactStellarFacilitatorScheme } from '@x402/stellar/exact/facilitator'
 import { ExactStellarScheme as ExactStellarServerScheme } from '@x402/stellar/exact/server'
 import { HTTPFacilitatorClient, x402ResourceServer } from '@x402/core/server'
 import { createEd25519Signer } from '@x402/stellar'
@@ -19,6 +18,7 @@ import { signManifest } from '../manifest/sign.js'
 import { resolvePayee } from '../internal/payee.js'
 import { usdcToUnits } from '../internal/usdc.js'
 import { extractPayerAddress } from './payer.js'
+import { createLocalFacilitator } from './internal/localFacilitator.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import {
   channelAuthorizer,
@@ -121,9 +121,8 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
 
   const useOzFacilitator = opts.network === 'mainnet' && opts.facilitatorApiKey
 
-  const localFacilitator = new ExactStellarFacilitatorScheme([signer], {
-    areFeesSponsored: true,
-  })
+  // Shared with the other adapter: accepts agent-vault (C...) payers (#831).
+  const localFacilitator = createLocalFacilitator([signer])
 
   let ozServer: x402ResourceServer | null = null
   if (useOzFacilitator) {
