@@ -6,11 +6,12 @@
  * gate, `changesets/action` can publish packages or rewrite the Version
  * Packages PR before CI finishes — or even when CI is red.
  *
- * Polls GitHub's check-runs API for `GITHUB_SHA` until every required CI
- * context from the `main protection` ruleset finishes with `conclusion:
- * 'success'`. Exits 1 immediately if any required check completes with a
- * non-success conclusion or if the timeout elapses, preventing
- * `changesets/action` from running `changeset publish` or `changeset version`.
+ * Polls GitHub's check-runs API for `GITHUB_SHA` until every CI job defined
+ * in `.github/workflows/ci.yml` finishes with `conclusion: 'success'`, except
+ * jobs explicitly listed in `NOT_RELEASE_BLOCKING`. Exits 1 immediately if
+ * any required check completes with a non-success conclusion or if the
+ * timeout elapses, preventing `changesets/action` from running
+ * `changeset publish` or `changeset version`.
  */
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
@@ -19,7 +20,7 @@ import { fileURLToPath } from 'node:url'
 /** GitHub Actions app integration ID (matches `main protection` ruleset). */
 export const GITHUB_ACTIONS_APP_ID = 15368
 
-/** Required CI job contexts from `.github/workflows/ci.yml` and the `main protection` ruleset. */
+/** Required CI job contexts from `.github/workflows/ci.yml`. */
 export const REQUIRED_CI_CONTEXTS = Object.freeze([
   'lint',
   'sdk-tests',
@@ -29,7 +30,12 @@ export const REQUIRED_CI_CONTEXTS = Object.freeze([
   'dependency-audit',
   'actionlint',
   'typecheck',
+  'release-rehearsal',
+  'migrations',
 ])
+
+/** CI jobs that are intentionally exempt from blocking Release. Keep empty unless a job truly must not gate publishing. */
+export const NOT_RELEASE_BLOCKING = Object.freeze([])
 
 const DEFAULT_POLL_INTERVAL_MS = 15_000
 const DEFAULT_TIMEOUT_MS = 20 * 60 * 1000
