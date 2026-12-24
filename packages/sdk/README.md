@@ -240,6 +240,18 @@ app.use('/price', routedock({
 }))
 ```
 
+### Request bodies and response types
+
+The payment middleware never reads the request body. It verifies the payment from the method, URL and headers only, and leaves the body stream untouched for whatever parses it next, so paid `POST` routes get their input whatever the mounting order:
+
+- **Express:** `express.json()`, `express.raw()`, `multer` and other parsers work mounted before or after `routedock()`. Mounting them after it means unpaid requests are rejected without being parsed.
+- **Fastify:** `routedockFastify` runs in an `onRequest` hook, before Fastify parses the body, so register content-type parsers as usual (`addContentTypeParser` included); the route sees `request.body` as it would without payments.
+- **Hono:** read the body in the route with `c.req.json()`, `c.req.formData()` and so on.
+
+The only header a settled payment adds to the route's response is `Payment-Receipt`. The route keeps full control of `Content-Type` and `Content-Length`: `res.json()` and Fastify's object serialization send `application/json`, and a route that sets its own type keeps it, on a first payment and on an idempotent replay alike.
+
+The `mpp-session` close (`DELETE`) is answered by the middleware itself. It reads its `{ amount, signature }` JSON body from `req.body` when a parser ran first, or from the request stream when none did.
+
 ## Session Lifecycle Hooks
 
 For `mpp-session` mode, the middleware exposes three hooks that fire at each stage of the payment channel lifecycle:
