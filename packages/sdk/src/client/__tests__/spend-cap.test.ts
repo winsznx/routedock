@@ -738,5 +738,54 @@ function fakeResult(mode: string, amount: string): PaymentResult {
   console.log('✓ Test 11: invalid or ambiguous endpointCaps keys throw a typed config error')
 }
 
+// ── Test 12: Two clients sharing one InMemorySpendStore enforce cap atomically (#815)
+
+{
+  const { manifest } = makeManifest({ modes: ['mpp-charge'], mppChargeAmount: '0.60' })
+  const server = await startTestServer(makeManifestHandler(manifest))
+
+  try {
+    const sharedWallet = Keypair.random()
+    const sharedStore = new InMemorySpendStore({ warn: false })
+    const clientA = new RouteDockClient({
+      wallet: sharedWallet,
+      network: 'testnet',
+      spendCap: { daily: '1.00', asset: 'USDC' },
+      spendStore: sharedStore,
+    })
+    const clientB = new RouteDockClient({
+      wallet: sharedWallet,
+      network: 'testnet',
+      spendCap: { daily: '1.00', asset: 'USDC' },
+      spendStore: sharedStore,
+    })
+    stubTrustlineCache(clientA)
+    stubTrustlineCache(clientB)
+    ;(clientA as any).charge.pay = async () => fakeResult('mpp-charge', '0.60')
+    ;(clientB as any).charge.pay = async () => fakeResult('mpp-charge', '0.60')
+
+    const results = await Promise.allSettled([
+      clientA.pay(`${server.url}/test`),
+      clientB.pay(`${server.url}/test`),
+    ])
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled')
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+
+    assert.equal(fulfilled.length, 1, 'exactly one concurrent 0.60 payment should fit under 1.00 cap')
+    assert.equal(rejected.length, 1, 'the second concurrent 0.60 payment must be rejected')
+    assert.ok(rejected[0]!.reason instanceof RouteDockPolicyRejectError)
+    assert.equal((rejected[0]!.reason as RouteDockPolicyRejectError).reason, 'local_daily_cap_exceeded')
+
+    const state = await sharedStore.read()
+    assert.ok(state)
+    assert.equal(state.totalMicros, '6000000', 'shared store must record only the winning 0.60 payment')
+
+    console.log('✓ Test 12: Concurrent pay() across two clients sharing InMemorySpendStore enforces cap atomically')
+  } finally {
+    await server.close()
+  }
+}
+
 console.log('\nAll spend-cap tests passed.')
 

@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express'
 import { stellar } from '@stellar/mpp/charge/server'
-import { Mppx, Request as MppxRequest } from 'mppx/server'
+import { Mppx } from 'mppx/server'
 import type { RouteDockManifest } from '../types.js'
 import { resolvePayee } from '../internal/payee.js'
 import { extractPayerAddress } from './payer.js'
@@ -15,6 +15,8 @@ import {
 } from './SeenTxStore.js'
 import { runSettlementClaim } from './internal/settlementFlow.js'
 import { resolveAssetContract } from '../internal/assetUtils.js'
+import { filterReplayHeaders, pickPaymentHeaders } from './internal/paymentHeaders.js'
+import { toBodylessFetchRequest } from './internal/nodeFetchRequest.js'
 
 type Network = 'testnet' | 'mainnet'
 
@@ -155,6 +157,15 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
             challenge.headers.forEach((v: string, k: string) => res.setHeader(k, v))
             res.send(await challenge.text())
             return { kind: 'failed' }
+      if (idempotencyKey) {
+        const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
+        if (replayCheck.kind === 'spent') {
+          res.status(402).json({ error: 'Payment already used' })
+          return
+        }
+        if (replayCheck.kind === 'replay') {
+          for (const [k, val] of Object.entries(filterReplayHeaders(replayCheck.record.headers))) {
+            res.setHeader(k, val)
           }
 
           // status 200 — payment verified
@@ -164,6 +175,22 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
             res.setHeader(k, v)
             receiptHeaders[k] = v
           })
+      // Never hand mppx the live body stream: the route's parser still needs it.
+      const fetchReq = toBodylessFetchRequest(req, res)
+      // `mppx['stellar/charge']` — method key is `name/intent`
+      const handler = (
+        mppx as unknown as {
+          'stellar/charge': (
+            opts: { amount: string; currency: string; recipient: string; description?: string },
+          ) => (input: globalThis.Request) => Promise<{ status: 402 | 200; challenge?: globalThis.Response; withReceipt?: (r: globalThis.Response) => globalThis.Response }>
+        }
+      )['stellar/charge']
+      const result = await handler({
+        amount: amountHumanReadable,
+        currency: assetContract,
+        recipient,
+        description: opts.manifest.name,
+      })(fetchReq)
 
           // Extract tx hash from receipt headers if available
           const receiptHeader = receipt.headers.get('payment-receipt')
@@ -196,6 +223,24 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
           for (const [k, val] of Object.entries(flow.record.headers)) {
             res.setHeader(k, val)
           }
+      // status 200 — payment verified. Copy only the payment headers: the
+      // placeholder Response carries a Content-Type that would override the
+      // route's own (#830).
+      const receipt = result.withReceipt!(new Response(null))
+      const receiptHeaders = pickPaymentHeaders(receipt.headers)
+      for (const [k, v] of Object.entries(receiptHeaders)) res.setHeader(k, v)
+
+      // Extract tx hash from receipt headers if available
+      const receiptHeader = receiptHeaders['payment-receipt']
+      let reference: string | undefined
+      if (receiptHeader) {
+        try {
+          const parsed = JSON.parse(
+            base64ToUtf8(receiptHeader),
+          ) as { reference?: string }
+          reference = parsed.reference
+        } catch {
+          // non-fatal — receipt is opaque/unparseable
         }
         next()
         return

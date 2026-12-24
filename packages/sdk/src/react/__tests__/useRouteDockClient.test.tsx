@@ -420,4 +420,118 @@ describe('useRouteDockClient', () => {
     })
     assert.notEqual(result.current, withKeypair)
   })
+
+  it('preserves default in-memory spend across expectedPayee and logger rebuilds, and isolates wallet/network changes (#815)', async () => {
+    const signerA = Keypair.random()
+    const signerB = Keypair.random()
+    const manifestA = makeSignedManifest(signerA, '0.60')
+    const manifestB = makeSignedManifest(signerB, '0.60')
+    const originA = `https://spend-a-${signerA.publicKey().slice(0, 8).toLowerCase()}.example`
+    const originB = `https://spend-b-${signerB.publicKey().slice(0, 8).toLowerCase()}.example`
+
+    const walletA = Keypair.random().secret()
+    const walletB = Keypair.random().secret()
+    stubTrustlineCache(walletA)
+    stubTrustlineCache(walletB)
+
+    const fetchMock = mock.method(
+      globalThis,
+      'fetch',
+      async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const body = url.startsWith(originA) ? manifestA : manifestB
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    )
+
+    try {
+      const logger1 = () => {}
+      const { result, rerender } = renderWith({
+        wallet: walletA,
+        network: 'testnet',
+        spendCap: { daily: '1.00', asset: 'USDC' },
+        expectedPayee: signerA.publicKey(),
+        logger: logger1,
+      })
+      const initialClient = result.current
+
+      // Stub x402 payment execution to settle 0.60 USDC without hitting Stellar RPC.
+      ;(initialClient as unknown as { x402: { pay: () => Promise<unknown> } }).x402.pay = async () => ({
+        data: { ok: true },
+        txHash: 'tx-1',
+        mode: 'x402',
+        amount: '0.60',
+        timestamp: Date.now(),
+      })
+
+      await initialClient.pay(`${originA}/price`)
+      const initialSpent = (await initialClient.getSpendStatus()).spentToday
+      assert.equal(initialSpent, '0.6')
+
+      // Rerender with a new expectedPayee (rebuilds client) — spentToday must survive.
+      rerender({
+        config: {
+          wallet: walletA,
+          network: 'testnet',
+          spendCap: { daily: '1.00', asset: 'USDC' },
+          expectedPayee: signerB.publicKey(),
+          logger: logger1,
+        },
+      })
+      const afterPayeeChange = result.current
+      assert.notEqual(afterPayeeChange, initialClient)
+      assert.equal((await afterPayeeChange.getSpendStatus()).spentToday, initialSpent)
+
+      // A second 0.60 payment against the rebuilt client must be blocked by the preserved cap.
+      await assert.rejects(
+        afterPayeeChange.pay(`${originB}/price`),
+        (err: unknown) =>
+          err instanceof RouteDockPolicyRejectError && err.reason === 'local_daily_cap_exceeded',
+      )
+
+      // Rerender with a new inline logger identity — spentToday must still survive.
+      const logger2 = () => {}
+      rerender({
+        config: {
+          wallet: walletA,
+          network: 'testnet',
+          spendCap: { daily: '1.00', asset: 'USDC' },
+          expectedPayee: signerB.publicKey(),
+          logger: logger2,
+        },
+      })
+      const afterLoggerChange = result.current
+      assert.notEqual(afterLoggerChange, afterPayeeChange)
+      assert.equal((await afterLoggerChange.getSpendStatus()).spentToday, initialSpent)
+
+      // Rerender with a different network — must start an isolated zeroed scope.
+      rerender({
+        config: {
+          wallet: walletA,
+          network: 'mainnet',
+          spendCap: { daily: '1.00', asset: 'USDC' },
+          expectedPayee: signerB.publicKey(),
+          logger: logger2,
+        },
+      })
+      assert.equal((await result.current.getSpendStatus()).spentToday, '0')
+
+      // Rerender with a different wallet — must start an isolated zeroed scope.
+      rerender({
+        config: {
+          wallet: walletB,
+          network: 'testnet',
+          spendCap: { daily: '1.00', asset: 'USDC' },
+          expectedPayee: signerB.publicKey(),
+          logger: logger2,
+        },
+      })
+      assert.equal((await result.current.getSpendStatus()).spentToday, '0')
+    } finally {
+      fetchMock.mock.restore()
+    }
+  })
 })
