@@ -160,6 +160,10 @@ export interface InMemorySpendStoreOptions {
   logger?: RouteDockLogger
 }
 
+function cloneDailySpend(state: DailySpend): DailySpend {
+  return { ...state, endpoints: { ...state.endpoints } }
+}
+
 /**
  * Default, non-durable {@link SpendStore}. Holds the accumulator on the heap, so
  * it resets on every process restart. Logs a startup warning unless silenced.
@@ -189,11 +193,25 @@ export class InMemorySpendStore implements SpendStore {
       scope !== undefined
         ? this.state.get(scope)
         : (this.state.get(DEFAULT_SCOPE) ?? (this.state.size === 1 ? [...this.state.values()][0] : undefined))
-    return state ? { ...state, endpoints: { ...state.endpoints } } : null
+    return state ? cloneDailySpend(state) : null
   }
 
   async write(state: DailySpend, scope: SpendScope = DEFAULT_SCOPE): Promise<void> {
-    this.state.set(scope, { ...state, endpoints: { ...state.endpoints } })
+    this.state.set(scope, cloneDailySpend(state))
+  }
+
+  async update(
+    fn: (prev: DailySpend | null) => DailySpend | undefined,
+    scope: SpendScope = DEFAULT_SCOPE,
+  ): Promise<DailySpend | null> {
+    const prev = this.state.get(scope) ?? null
+    const next = fn(prev ? cloneDailySpend(prev) : null)
+    if (next === undefined) {
+      return prev ? cloneDailySpend(prev) : null
+    }
+    const stored = cloneDailySpend(next)
+    this.state.set(scope, stored)
+    return cloneDailySpend(stored)
   }
 }
 
