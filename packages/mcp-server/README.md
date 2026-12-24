@@ -53,6 +53,8 @@ ROUTEDOCK_REGISTRY_ACCOUNTS="G...,G..."  # Stellar accounts that registered prov
 SUPABASE_URL="https://..."
 # Note: Use the anon key (anon + public_read_providers RLS is sufficient). Do NOT use the service-role key.
 SUPABASE_KEY="..."
+# Optional: allow unbound payments if the configured registry errors or times out (default: false / fail closed)
+ROUTEDOCK_REGISTRY_FAIL_OPEN="false"
 ```
 
 ## Available Tools
@@ -142,14 +144,18 @@ origin, so listing keeps working with only one of them configured. At least one 
   configured with (`STELLAR_NETWORK`), so providers on the other network are not returned.
 - `limit` (optional): Maximum number of providers to return (1 to 50, default 50)
 
-**Returns:** `count`, the `network` and `limit` that were applied, a `truncated` flag, and each provider's
+**Returns:** `count`, the `network` and `limit` that were applied, a `truncated` flag, optional `registry`
+health (`{ supabase, onchain, degraded }`), and each provider's
 capabilities, `verified` state, registered `payee`, `source` (`supabase` or `onchain`) and accepted `assets` (with
 `asset` as its primary one). Operator-verified providers are listed first, then the most recently seen. Unverified
 providers are listed too, flagged `verified: false`.
 
 **Payee binding.** When `pay_for_data` or `open_session` targets the origin of a listed provider, the payment
 itself is bound to that provider's registered `payee` (verified providers only): a manifest signed by a different key is rejected with
-`RouteDockSignatureError` before anything is estimated, paid or signed.
+`RouteDockSignatureError` before anything is estimated, paid or signed. If all configured registry sources error or
+time out for that origin (and no healthy source lists it), the call fails closed (`isError: true`) instead of silently
+making an unbound payment; set `ROUTEDOCK_REGISTRY_FAIL_OPEN=true` only if you explicitly want unbound fallback during
+registry outages.
 
 ### quote_provider
 
@@ -168,7 +174,7 @@ Show how much of the daily spend cap (`ROUTEDOCK_DAILY_CAP`) has been used today
 
 **Parameters:** none
 
-**Returns:** `asset`, `daily`, `spentToday`, `remainingToday`, `day` (UTC) and, when per-endpoint caps are
+**Returns:** `asset`, `daily`, `spentToday`, `remainingToday`, `day` (UTC), optional `registry` health (`{ supabase, onchain, degraded }`) when a provider registry is configured, and, when per-endpoint caps are
 configured, `endpoints` with each origin's `cap` and `spent`. A payment in flight counts; a failed one does not.
 
 ### Tool annotations
