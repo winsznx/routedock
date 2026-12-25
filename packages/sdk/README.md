@@ -154,14 +154,15 @@ const store: SpendStore = {
 }
 ```
 
-**The cap is per wallet, network and asset.** The client passes a scope
-(`${network}:${walletPublicKey}:${asset}`) to the store, and `FileSpendStore`
-keeps one daily accumulator per scope in the file. A testnet demo run therefore
-never counts against a mainnet budget, and two wallets sharing one file each get
-their own cap. A file written by an older version (one bare accumulator) is
-adopted by the first client that reads it, so today's total is kept. A custom
-`SpendStore` may ignore the optional `scope` argument, but then it pools every
-client that uses it into one cap.
+**The cap is per paying account, network and asset.** The client passes a scope
+(`${network}:${payerAddress}:${asset}`) to the store, and `FileSpendStore`
+keeps one daily accumulator per scope in the file. `payerAddress` is the wallet
+public key normally, or the vault contract in `agent-vault` / `nulth` custody
+modes. A testnet demo run therefore never counts against a mainnet budget, and
+two payers sharing one file each get their own cap. A file written by an older
+version (one bare accumulator) is adopted by the first client that reads it, so
+today's total is kept. A custom `SpendStore` may ignore the optional `scope`
+argument, but then it pools every client that uses it into one cap.
 
 `FileSpendStore` expands a leading `~` to the home directory and resolves the
 path to an absolute one (`store.filePath`), so `~/.routedock/spend.json` works
@@ -186,6 +187,15 @@ const client = new RouteDockClient({
 })
 ```
 
+- **`wallet` is the fee payer only.** The vault contract pays, so the balance
+  preflight and the local spend cap follow the vault, not the fee-payer key. A
+  funded fee-payer account with no USDC trustline is the normal setup; the
+  client does not ask it to hold USDC. Before signing, it simulates the asset
+  SAC's `balance(vault)` and throws `RouteDockInsufficientBalanceError` when the
+  vault cannot cover the price, without consuming local spend budget.
+- **Spend cap scope.** Existing vault users get a fresh accumulator under the
+  new payer-based scope key (`${network}:${vaultContract}:${asset}`) after
+  upgrading; earlier spend recorded under the fee-payer key is not carried over.
 - **x402 only.** `mpp-charge` and `mpp-session` / `mpp-session-ws` throw a clear
   error: the session channel address is not on the vault allowlist and the vault
   rejects create-contract contexts.
@@ -936,6 +946,7 @@ try {
 | `RouteDockSignatureError` | no | Signing or commitment failure |
 | `RouteDockVoucherMonotonicityError` | no | Non-increasing voucher amount |
 | `RouteDockPolicyRejectError` | no | Local spend cap exceeded |
+| `RouteDockInsufficientBalanceError` | no | Vault contract cannot cover the payment amount |
 | `RouteDockChannelStateError` | no | Channel simulate/close invariant violation |
 
 ## Mode Selection Logic
