@@ -41,6 +41,11 @@ import { RouteDockManifestError } from '../errors.js'
 import { readSettleResult } from '../internal/settleResult.js'
 import { recordSessionSettlement } from './internal/vaultSettlement.js'
 import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
+import {
+  readStoredCumulative,
+  resolveSessionDelete,
+  voucherRecordKey as buildVoucherRecordKey,
+} from './internal/sessionClose.js'
 import { filterReplayHeaders, pickPaymentHeaders } from './internal/paymentHeaders.js'
 import {
   resolveVaultSettlementConfig,
@@ -535,12 +540,9 @@ function createMppSessionHandlerState(
   // reset, so a retried close replays the settlement this handler already
   // broadcast instead of closing the channel twice (#819).
   const closeRecordKey = `routedock:session:close:${sessionPricing.channelFactory}`
+  const voucherRecordKey = buildVoucherRecordKey(sessionPricing.channelFactory)
 
   const innerStore = opts.sessionStore ?? Store.memory()
-  // mppx's own cumulative entry for this channel — the highest voucher it has
-  // verified, written through wrappedStore independently of routedock's
-  // record. It is the only floor a handler with no record can read.
-  const cumulativeKey = `stellar:channel:cumulative:${sessionPricing.channelFactory}`
   // The last voucher mppx actually verified — amount, its signature, and the
   // payer it named. Only `commit` (called after a successful verify) may set
   // this; nothing derived from an unverified header may reach it.
@@ -805,24 +807,16 @@ function createMppSessionHandlerState(
         closeSig =
           record?.signature ||
           (bodyAmount === recordAmount ? body?.signature ?? '' : '')
+      const storedCumulative = await readStoredCumulative(innerStore, sessionPricing.channelFactory)
+      const decision = resolveSessionDelete({ record, storedCumulative, body })
+
+      if (decision.action === 'conflict') {
+        return c.json({ closeTxHash: null, error: decision.error }, 409)
       }
 
-      if (closeAmount > 0n && closeSig) {
-        // Floor: a DELETE close must never broadcast below the highest voucher
-        // mppx verified for this channel. The routedock record normally covers
-        // this, but a rebuilt instance with no record (a session opened before
-        // the record existed, or a failed record write) has nothing else to
-        // compare against. The entry is read only — it belongs to mppx.
-        const storedCumulative = await readStoredCumulative()
-        if (storedCumulative !== null && closeAmount < storedCumulative) {
-          return c.json(
-            {
-              closeTxHash: null,
-              error: 'close amount below the highest verified voucher',
-            },
-            409,
-          )
-        }
+      if (decision.action === 'close') {
+        const closeAmount = decision.amount
+        const closeSig = decision.signature
 
         let closeTxHash: string
         try {
@@ -1020,7 +1014,7 @@ function isWebSocketUpgradeRequest(c: {
  * ```ts
  * import { routedockHono } from '@routedock/routedock/provider/hono'
  *
- * app.use('/price', routedockHono({
+ * app.use('*', routedockHono({
  *   modes: ['x402', 'mpp-charge'],
  *   pricing: { x402: '0.001', 'mpp-charge': '0.0008' },
  *   ...
