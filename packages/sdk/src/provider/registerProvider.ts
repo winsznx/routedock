@@ -96,9 +96,18 @@ export async function registerProvider(
 
   const { data: existing, error: readError } = await supabase
     .from('providers')
-    .select('manifest_digest, last_seen_at')
+    .select('manifest_digest, last_seen_at, verified')
     .eq('base_url', normalizedBaseUrl)
     .maybeSingle()
+
+  if (!readError && existing?.verified === true && existing.manifest_digest !== digest) {
+    resolveLogger(logger)(
+      'warn',
+      '[routedock] registerProvider: the manifest for a verified provider changed. ' +
+        'The database guard will clear providers.verified; an operator must review and re-verify this provider.',
+      { baseUrl: normalizedBaseUrl },
+    )
+  }
 
   if (!readError && existing && existing.manifest_digest === digest) {
     const lastSeen = Date.parse(String(existing.last_seen_at))

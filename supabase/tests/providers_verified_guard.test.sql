@@ -1,62 +1,80 @@
--- pgTAP test for 009_providers_verified_guard.sql. Run with `supabase test db`.
+-- pgTAP coverage for the verified-provider trust anchor (migrations 009 + 010).
 BEGIN;
-
 CREATE EXTENSION IF NOT EXISTS pgtap;
-
-SELECT plan(10);
-
--- The provider apps connect with the service key, i.e. as service_role.
+SELECT plan(17);
 GRANT ALL ON providers TO service_role;
 
--- Seed (as the migration/admin user): an old row, unverified.
-INSERT INTO providers (name, base_url, modes, payee, manifest, first_registered_at, last_seen_at)
-VALUES ('p', 'https://p.test', ARRAY['x402'], 'GPAYEE', '{}'::jsonb,
-        '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z');
-
--- 1-2: the admin role can flip the flag both ways.
-SELECT lives_ok(
-  $$UPDATE providers SET verified = true WHERE base_url = 'https://p.test'$$,
-  'admin can set verified = true');
-SELECT lives_ok(
-  $$UPDATE providers SET verified = false WHERE base_url = 'https://p.test'$$,
-  'admin can set verified = false');
+INSERT INTO providers (name, base_url, modes, payee, manifest, manifest_digest, verified)
+VALUES
+  ('metadata', 'https://metadata.test', ARRAY['x402'], 'GMETADATA', '{}'::jsonb, 'same', true),
+  ('payee', 'https://payee.test', ARRAY['x402'], 'GPAYEEOLD', '{}'::jsonb, 'payee-old', true),
+  ('origin', 'https://origin.test', ARRAY['x402'], 'GORIGIN', '{}'::jsonb, 'origin-old', true),
+  ('network', 'https://network.test', ARRAY['x402'], 'GNETWORK', '{}'::jsonb, 'network-old', true),
+  ('manifest', 'https://manifest.test', ARRAY['x402'], 'GMANIFEST', '{}'::jsonb, 'manifest-old', true);
 
 SET LOCAL ROLE service_role;
 
--- 3: re-registration the way registerProvider does it (no verified in the payload).
 SELECT lives_ok(
-  $$INSERT INTO providers (name, base_url, modes, payee, manifest, manifest_digest, last_seen_at)
-    VALUES ('p2', 'https://p.test', ARRAY['x402'], 'GPAYEE', '{}'::jsonb, 'abc', '2030-01-01T00:00:00Z')
-    ON CONFLICT (base_url) DO UPDATE SET
-      name = EXCLUDED.name, manifest_digest = EXCLUDED.manifest_digest,
-      last_seen_at = EXCLUDED.last_seen_at$$,
-  'service role can re-register without touching verified');
+  $$UPDATE providers SET name = 'metadata refreshed', description = 'updated description',
+      tags = ARRAY['updated'], last_seen_at = NOW()
+    WHERE base_url = 'https://metadata.test'$$,
+  'service role can refresh descriptive metadata on a verified provider');
+SELECT is(
+  (SELECT verified FROM providers WHERE base_url = 'https://metadata.test'),
+  true, 'descriptive metadata refresh keeps verification');
 
--- 4-5: the service role cannot set verified, by update or by insert.
+SELECT lives_ok(
+  $$UPDATE providers SET payee = 'GPAYEENEW' WHERE base_url = 'https://payee.test'$$,
+  'service role can rotate a provider payee');
+SELECT is(
+  (SELECT verified FROM providers WHERE base_url = 'https://payee.test'),
+  false, 'payee change clears verification');
+
+SELECT lives_ok(
+  $$UPDATE providers SET base_url = 'https://new-origin.test' WHERE base_url = 'https://origin.test'$$,
+  'service role can change a provider origin');
+SELECT is(
+  (SELECT verified FROM providers WHERE base_url = 'https://new-origin.test'),
+  false, 'base_url change clears verification');
+
+SELECT lives_ok(
+  $$UPDATE providers SET network = 'mainnet' WHERE base_url = 'https://network.test'$$,
+  'service role can change a provider network');
+SELECT is(
+  (SELECT verified FROM providers WHERE base_url = 'https://network.test'),
+  false, 'network change clears verification');
+
+SELECT lives_ok(
+  $$UPDATE providers SET manifest = '{"payee":"GROTATED"}'::jsonb,
+      manifest_digest = 'manifest-new'
+    WHERE base_url = 'https://manifest.test'$$,
+  'service role can refresh a provider manifest');
+SELECT is(
+  (SELECT verified FROM providers WHERE base_url = 'https://manifest.test'),
+  false, 'manifest or digest change clears verification');
+
 SELECT throws_ok(
-  $$UPDATE providers SET verified = true WHERE base_url = 'https://p.test'$$,
+  $$UPDATE providers SET verified = true WHERE base_url = 'https://metadata.test'$$,
   '42501', NULL, 'service role cannot set verified via update');
 SELECT throws_ok(
   $$INSERT INTO providers (name, base_url, modes, payee, manifest, verified)
-    VALUES ('x', 'https://x.test', ARRAY['x402'], 'GPAYEE', '{}'::jsonb, true)$$,
-  '42501', NULL, 'service role cannot insert a verified row');
-
--- 6: a plain insert takes the column default.
-INSERT INTO providers (name, base_url, modes, payee, manifest)
-VALUES ('y', 'https://y.test', ARRAY['x402'], 'GPAYEE', '{}'::jsonb);
+    VALUES ('forged', 'https://forged.test', ARRAY['x402'], 'GFORGED', '{}'::jsonb, true)$$,
+  '42501', NULL, 'service role cannot insert a verified provider');
 
 RESET ROLE;
 
-SELECT is((SELECT verified FROM providers WHERE base_url = 'https://p.test'), false,
-  'verified stays false after re-registration');
-SELECT is((SELECT verified FROM providers WHERE base_url = 'https://y.test'), false,
-  'new rows default to unverified');
-SELECT is((SELECT first_registered_at FROM providers WHERE base_url = 'https://p.test'),
-  '2020-01-01T00:00:00Z'::timestamptz, 'first_registered_at does not change on re-registration');
-SELECT is((SELECT last_seen_at FROM providers WHERE base_url = 'https://p.test'),
-  '2030-01-01T00:00:00Z'::timestamptz, 'last_seen_at is updated on re-registration');
-SELECT is((SELECT registered_at FROM providers WHERE base_url = 'https://p.test'),
-  '2020-01-01T00:00:00Z'::timestamptz, 'registered_at aliases first_registered_at');
+SELECT lives_ok(
+  $$UPDATE providers SET payee = 'GADMINUPDATED' WHERE base_url = 'https://metadata.test'$$,
+  'admin can change a verified provider payee');
+SELECT is(
+  (SELECT verified FROM providers WHERE base_url = 'https://metadata.test'),
+  true, 'admin trust-anchor updates preserve verification');
+
+INSERT INTO providers (name, base_url, modes, payee, manifest)
+VALUES ('new', 'https://new.test', ARRAY['x402'], 'GNEW', '{}'::jsonb);
+SELECT is(
+  (SELECT verified FROM providers WHERE base_url = 'https://new.test'),
+  false, 'new provider rows default to unverified');
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -34,6 +34,37 @@ jobs:
           fetch-depth: 0
       - name: Apply migrations and seed
         run: bash scripts/check-migrations.sh
+      - name: Install pgTAP in the Postgres service
+        run: |
+          postgres_container="$(docker ps -q --filter 'ancestor=postgres:15' | head -n 1)"
+          if [ -z "$postgres_container" ]; then
+            echo "::error::Could not find the Postgres 15 service container"
+            exit 1
+          fi
+          docker exec "$postgres_container" bash -lc 'apt-get update && apt-get install -y postgresql-15-pgtap'
+      - name: Run pgTAP database tests
+        shell: bash
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pgtap'
+          shopt -s nullglob
+          tests=(supabase/tests/*.sql)
+          if (( ${#tests[@]} == 0 )); then
+            echo "::error::No pgTAP test files found in supabase/tests/"
+            exit 1
+          fi
+          for test_file in "${tests[@]}"; do
+            echo "==> Running $test_file"
+            output="$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -X -qAt -f "$test_file")"
+            printf '%s\\n' "$output"
+            if grep -Eq '^not ok([[:space:]]|$)' <<< "$output"; then
+              echo "::error::pgTAP assertions failed in $test_file"
+              exit 1
+            fi
+            if ! grep -Eq '^1\\.\\.[0-9]+' <<< "$output"; then
+              echo "::error::pgTAP test $test_file did not emit a TAP plan"
+              exit 1
+            fi
+          done
       - name: Show publication tables
         run: psql "$DATABASE_URL" -c "select tablename from pg_publication_tables where pubname='supabase_realtime' order by tablename;"
       - name: Re-apply migrations added by this change
