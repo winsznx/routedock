@@ -40,6 +40,7 @@ import { resolveAssetContract } from '../internal/assetUtils.js'
 import { RouteDockManifestError } from '../errors.js'
 import { readSettleResult } from '../internal/settleResult.js'
 import { recordSessionSettlement } from './internal/vaultSettlement.js'
+import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
 import { filterReplayHeaders, pickPaymentHeaders } from './internal/paymentHeaders.js'
 import {
   resolveVaultSettlementConfig,
@@ -530,6 +531,10 @@ function createMppSessionHandlerState(
   const payeeKeypair = Keypair.fromSecret(opts.payeeSecretKey)
   const logger = resolveLogger(opts.logger)
   const voucherRecordKey = `routedock:session:voucher:${sessionPricing.channelFactory}`
+  // Kept after a clean close, and deliberately NOT cleared by the DELETE
+  // reset, so a retried close replays the settlement this handler already
+  // broadcast instead of closing the channel twice (#819).
+  const closeRecordKey = `routedock:session:close:${sessionPricing.channelFactory}`
 
   const innerStore = opts.sessionStore ?? Store.memory()
   // mppx's own cumulative entry for this channel — the highest voucher it has
@@ -546,6 +551,9 @@ function createMppSessionHandlerState(
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let settledCleanly = false
   let abortListenerArmed = false
+  // The settlement this handler already broadcast, kept across the DELETE
+  // reset so a retried close replays the same hash instead of closing twice (#819).
+  let closedRecord: { closeTxHash: string; amount: bigint; closedAt: number } | null = null
 
   function clearIdleTimer(): void {
     if (idleTimer) {
@@ -600,6 +608,29 @@ function createMppSessionHandlerState(
       return null
     }
     return record
+  }
+
+  // The settlement this handler already broadcast, read back so a repeated
+  // DELETE replays it instead of closing the channel a second time (#819).
+  async function loadClosedRecord(): Promise<{ closeTxHash: string; amount: bigint; closedAt: number } | null> {
+    if (closedRecord) return closedRecord
+    try {
+      const stored = (await innerStore.get(closeRecordKey)) as
+        | { closeTxHash?: unknown; amount?: unknown; closedAt?: unknown }
+        | undefined
+      if (!stored || typeof stored.closeTxHash !== 'string' || typeof stored.amount !== 'string') {
+        return null
+      }
+      closedRecord = {
+        closeTxHash: stored.closeTxHash,
+        amount: BigInt(stored.amount),
+        closedAt: typeof stored.closedAt === 'number' ? stored.closedAt : 0,
+      }
+    } catch {
+      // Unreadable close record: treat as not closed rather than failing the DELETE.
+      return null
+    }
+    return closedRecord
   }
 
   // mppx's cumulative amount for this channel, or null when there is no
@@ -734,6 +765,7 @@ function createMppSessionHandlerState(
 
     async handleDelete(c: DeleteContext): Promise<Response> {
       await loadPersistedRecord()
+      const priorClose = await loadClosedRecord()
       let body: { amount?: string; signature?: string } | undefined
       try {
         body = await c.req.json() as { amount?: string; signature?: string }
@@ -743,6 +775,22 @@ function createMppSessionHandlerState(
 
       const bodyAmount = body?.amount ? BigInt(body.amount) : 0n
       const recordAmount = record?.amount ?? 0n
+
+      // Already settled: a retried DELETE carries the same body amount against
+      // a record the first close reset to zero. Replay the recorded hash
+      // instead of closing the channel again (#819).
+      if (priorClose && bodyAmount <= priorClose.amount) {
+        settledCleanly = true
+        sessionOpened = false
+        voucherCount = 0
+        orphanFlagged = false
+        record = null
+        abortListenerArmed = false
+        clearIdleTimer()
+        await innerStore.delete(voucherRecordKey)
+        return c.json({ closeTxHash: priorClose.closeTxHash, alreadyClosed: true })
+      }
+
       let closeAmount: bigint
       let closeSig: string
       if (bodyAmount > recordAmount) {
@@ -776,13 +824,48 @@ function createMppSessionHandlerState(
           )
         }
 
-        const closeTxHash = await channelClose({
-          channel: sessionPricing.channelFactory,
-          amount: closeAmount,
-          signature: hexToBytes(closeSig),
-          feePayer: channelAuthorizer(payeeKeypair),
-          network: networkId,
-        })
+        let closeTxHash: string
+        try {
+          closeTxHash = await channelClose({
+            channel: sessionPricing.channelFactory,
+            amount: closeAmount,
+            signature: hexToBytes(closeSig),
+            feePayer: channelAuthorizer(payeeKeypair),
+            network: networkId,
+          })
+        } catch (err) {
+          if (isChannelAlreadyClosed(err)) {
+            // Closed on-chain but this handler holds no settlement hash for it
+            // (evicted before the close landed). Terminal, not retryable:
+            // answer 409 so the client stops instead of polling a 500 (#819).
+            settledCleanly = true
+            sessionOpened = false
+            voucherCount = 0
+            orphanFlagged = false
+            record = null
+            abortListenerArmed = false
+            clearIdleTimer()
+            await innerStore.delete(voucherRecordKey)
+            return c.json(
+              { error: 'channel_closed', message: 'channel is already closed on-chain' },
+              409,
+            )
+          }
+          throw err
+        }
+
+        // Remember the settlement before responding, so a DELETE arriving
+        // right behind this one replays it instead of re-closing.
+        closedRecord = { closeTxHash, amount: closeAmount, closedAt: Date.now() }
+        try {
+          await innerStore.put(closeRecordKey, {
+            closeTxHash,
+            amount: closeAmount.toString(),
+            closedAt: closedRecord.closedAt,
+          })
+        } catch (err) {
+          logger('error', '[mpp-session] failed to persist the close record', { error: err })
+        }
 
         // Clean close — suppress any orphan flagging for this session. Only
         // after the close broadcast succeeded: if channelClose throws, the

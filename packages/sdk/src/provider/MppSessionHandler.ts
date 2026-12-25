@@ -344,7 +344,6 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
       if (req.method === 'DELETE') {
         await loadPersistedRecord()
         const priorClose = await loadClosedRecord()
-        const body = req.body as { amount?: string; signature?: string } | undefined
         const body = (await readJsonBodyOnce(req)) as { amount?: string; signature?: string } | undefined
         const bodyAmount = body?.amount ? BigInt(body.amount) : 0n
         const recordAmount = record?.amount ?? 0n
