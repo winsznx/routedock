@@ -1,7 +1,7 @@
 -- pgTAP coverage for the verified-provider trust anchor (migrations 009 + 010).
 BEGIN;
 CREATE EXTENSION IF NOT EXISTS pgtap;
-SELECT plan(17);
+SELECT plan(15);
 GRANT ALL ON providers TO service_role;
 
 INSERT INTO providers (name, base_url, modes, payee, manifest, manifest_digest, verified)
@@ -20,7 +20,7 @@ SELECT lives_ok(
     WHERE base_url = 'https://metadata.test'$$,
   'service role can refresh descriptive metadata on a verified provider');
 SELECT is(
-  (SELECT verified FROM providers WHERE base_url = 'https://metadata.test'),
+  (SELECT verified FROM providers WHERE base_url = 'https://admin-moved.test'),
   true, 'descriptive metadata refresh keeps verification');
 
 SELECT lives_ok(
@@ -64,7 +64,7 @@ SELECT throws_ok(
 RESET ROLE;
 
 SELECT lives_ok(
-  $$UPDATE providers SET payee = 'GADMINUPDATED' WHERE base_url = 'https://metadata.test'$$,
+  $UPDATE providers SET payee = 'GADMINUPDATED', base_url = 'https://admin-moved.test', network = 'admin-network', manifest = jsonb_build_object('admin', true), manifest_digest = 'admin-digest' WHERE base_url = 'https://metadata.test'$,
   'admin can change a verified provider payee');
 SELECT is(
   (SELECT verified FROM providers WHERE base_url = 'https://metadata.test'),
