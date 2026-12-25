@@ -107,7 +107,10 @@ export class MppChargeClient {
       // the manifest price against the caps. See #817.
       const signed = signedAmount
       const paid = signed !== undefined
-      const txHash = readSettlementHash(response)
+      // Only read the settlement hash on a paid response. An unchallenged 2xx
+      // that carries a Payment-Receipt header is still free, so txHash must be
+      // null and downstream callers must not treat it as a payment.
+      const txHash = paid ? readSettlementHash(response) : null
 
       const amount = signed ?? '0'
       const body = await readPaymentResponse(

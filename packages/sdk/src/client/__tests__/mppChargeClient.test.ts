@@ -276,10 +276,10 @@ describe('MppChargeClient — unchallenged 2xx is not a payment (#817)', () => {
     const client = new MppChargeClient(Keypair.random(), 'testnet')
     const result = await client.pay('https://provider.test/price', buildManifest())
 
-    // The header is still surfaced, but nothing was signed, so paid is false
-    // and the manifest price is not charged against the caps.
+    // Nothing was signed, so the receipt header must not surface as a txHash,
+    // paid is false, and the manifest price is not charged against the caps.
     assert.equal(result.amount, '0')
-    assert.equal(result.txHash, TX_HASH_ABC123)
+    assert.equal(result.txHash, null)
     assert.equal(result.paid, false)
   })
 })
