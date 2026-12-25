@@ -541,7 +541,6 @@ export async function handleOpenSession(
     )
   }
 
-  const expectedPayee = await registeredPayeeFor(url, deps)
   const payeeCheck = await registeredPayeeFor(url, deps)
   if ('error' in payeeCheck) return err(payeeCheck.error)
 

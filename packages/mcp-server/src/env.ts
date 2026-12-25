@@ -121,6 +121,7 @@ export function parseEnv(
     spendStorePath,
     registryAccounts,
     vault,
+    ...(registryFailOpen ? { registryFailOpen: true } : {}),
   }
 }
 
@@ -151,7 +152,6 @@ export function parseAgentVaultConfig(env: NodeJS.ProcessEnv): AgentVaultConfig 
     throw new Error(
       'Invalid ROUTEDOCK_VAULT_CONTRACT: expected a Soroban contract address (C... strkey)',
     )
-    ...(registryFailOpen ? { registryFailOpen: true } : {}),
   }
   if (!agentSecret.startsWith('S') || !StrKey.isValidEd25519SecretSeed(agentSecret)) {
     throw new Error(

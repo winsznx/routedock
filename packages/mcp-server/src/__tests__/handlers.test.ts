@@ -247,6 +247,24 @@ function baseDeps(overrides: Partial<HandlerDeps> = {}): HandlerDeps {
 // ---------------------------------------------------------------------------
 
 describe('handlePayForData', () => {
+  it('returns a vault-refused tool error for a vault policy rejection', async () => {
+    const result = await handlePayForData(
+      { url: 'https://provider.example.com/data', max_amount: '1.00' },
+      baseDeps({
+        client: makeClient({
+          pay: async () => {
+            throw new RouteDockPolicyRejectError('vault_lifetime_cap_exceeded')
+          },
+        }),
+      }),
+    )
+    assert.equal(result.isError, true)
+    const body = parseResult(result) as { error: string }
+    assert.match(body.error, /Agent vault rejected this payment/)
+    assert.match(body.error, /vault_lifetime_cap_exceeded/)
+    assert.match(body.error, /Do not retry/)
+  })
+
   it('reports paid text data with its settlement hash and content type', async () => {
     // #given a paid provider response that contains text rather than JSON.
     const result = await handlePayForData(
@@ -448,6 +466,30 @@ describe('handlePayForData', () => {
 // ---------------------------------------------------------------------------
 
 describe('handleOpenSession', () => {
+  it('returns a tool error in agent-vault custody without opening a session', async () => {
+    let opened = 0
+    const client = {
+      ...makeClient({
+        openSession: async () => {
+          opened++
+          throw new Error('openSession must not run in agent-vault custody')
+        },
+      }),
+      custodyMode: 'agent-vault',
+    } as unknown as HandlerDeps['client']
+    const sessions = new Map()
+    const result = await handleOpenSession(
+      { url: 'https://provider.example.com/stream/orderbook' },
+      baseDeps({ client, openSessions: sessions }),
+      'secret123',
+    )
+    assert.equal(result.isError, true)
+    const body = parseResult(result) as any
+    assert.match(body.error, /agent-vault custody/)
+    assert.equal(opened, 0, 'openSession must not be called')
+    assert.equal(sessions.size, 0, 'no session may be stored')
+  })
+
   it('returns isError when COMMITMENT_SECRET is missing', async () => {
     const result = await handleOpenSession(
       { url: 'https://provider.example.com' },
