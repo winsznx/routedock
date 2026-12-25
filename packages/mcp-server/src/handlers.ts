@@ -573,7 +573,7 @@ export async function handleOpenSession(
     fetchManifest ?? ((o: string, payee?: string) => sdkFetchManifest(o, undefined, undefined, payee))
   let cachedManifest: RouteDockManifest | undefined
   const loadManifest = async (): Promise<RouteDockManifest> => {
-    cachedManifest ??= await fetcher(origin, expectedPayee)
+    cachedManifest ??= await fetcher(origin, payeeCheck.expectedPayee)
     return cachedManifest
   }
 
@@ -602,13 +602,14 @@ export async function handleOpenSession(
       manifest.pricing?.['mpp-session-ws']?.min_deposit
     if (minDeposit !== undefined) {
       const minStroops = stroopsOrNull(minDeposit)
-      if (minStroops === null || minStroops <= 0n) {
+      if (minStroops === null) {
         return err(
           `Provider manifest at ${origin} declares a malformed min_deposit ` +
             `${JSON.stringify(minDeposit)}; RouteDock will not open a session against it.`,
         )
       }
-      if (depositStroops < minStroops) {
+      // The manifest schema allows a non-negative price, so "0" means no minimum.
+      if (minStroops > 0n && depositStroops < minStroops) {
         return err(
           `initial_deposit ${initial_deposit} is below this provider's min_deposit ${minDeposit}. ` +
             `RouteDock channels are pre-deployed and funded out-of-band before the agent runs — ` +

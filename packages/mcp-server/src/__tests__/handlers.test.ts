@@ -1722,6 +1722,19 @@ describe('handleOpenSession manifest trust (#825)', () => {
     assert.equal(at.isError, undefined)
   })
 
+  it('treats min_deposit "0" as no minimum', async () => {
+    const manifest = {
+      pricing: { 'mpp-session': { min_deposit: '0' } },
+      endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
+    } as unknown as RouteDockManifest
+    const result = await handleOpenSession(
+      { url: 'https://provider.example.com', initial_deposit: '0.0000001' },
+      baseDeps({ fetchManifest: async () => manifest, openSessions: new Map() }),
+      'secret123',
+    )
+    assert.equal(result.isError, undefined)
+  })
+
   it('rejects a manifest whose min_deposit cannot be parsed', async () => {
     const manifest = {
       pricing: { 'mpp-session': { min_deposit: 'ten' } },
