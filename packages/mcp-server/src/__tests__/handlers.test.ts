@@ -526,7 +526,7 @@ describe('handleOpenSession', () => {
 
   it('returns isError when COMMITMENT_SECRET is missing', async () => {
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com' },
+      { url: 'https://provider.example.com', max_rate: '0.01' },
       baseDeps(),
       undefined,
     )

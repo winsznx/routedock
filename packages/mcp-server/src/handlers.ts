@@ -775,7 +775,10 @@ export async function handleStreamSession(
 
   const limit = max_messages ?? 1
   const messages: unknown[] = []
-  const statsBefore = session.stats()
+  // Snapshot the string now: a session's stats() may hand back the same
+  // mutable object it updates while vouchers are issued, so reading it after
+  // the stream would make the before/after cumulative equal and report zero.
+  const beforeCumulative = session.stats().currentCumulative
   const iterator = session.stream()[Symbol.asyncIterator]()
 
   try {
@@ -799,10 +802,7 @@ export async function handleStreamSession(
               channel_id,
               count: messages.length,
               rate: statsAfter.rate,
-              spent_this_call: cumulativeSpent(
-                statsBefore.currentCumulative,
-                statsAfter.currentCumulative,
-              ),
+              spent_this_call: cumulativeSpent(beforeCumulative, statsAfter.currentCumulative),
               total_spent: statsAfter.currentCumulative,
               messages,
               stats: statsAfter,
@@ -825,7 +825,7 @@ export async function handleStreamSession(
     channel_id,
     count: messages.length,
     rate: statsAfter.rate,
-    spent_this_call: cumulativeSpent(statsBefore.currentCumulative, statsAfter.currentCumulative),
+    spent_this_call: cumulativeSpent(beforeCumulative, statsAfter.currentCumulative),
     total_spent: statsAfter.currentCumulative,
     messages,
     stats: statsAfter,
