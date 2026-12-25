@@ -88,7 +88,7 @@ export const TOOLS: Tool[] = [
   {
     name: 'open_session',
     description:
-      "Open a sustained MPP session with a provider for streaming data. Requires COMMITMENT_SECRET to be configured. Returns a channel_id — pass it to stream_session to pull data and to close_session when done, or the channel collateral can never be settled.",
+      "Open a sustained MPP session with a provider for streaming data. Requires COMMITMENT_SECRET and a max_rate price ceiling (call quote_provider first to see the provider's advertised session rate). Returns a channel_id and the per-voucher rate — pass channel_id to stream_session to pull data and to close_session when done, or the channel collateral can never be settled.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -97,20 +97,25 @@ export const TOOLS: Tool[] = [
           description:
             "The provider's streaming endpoint URL (e.g., https://api-b.routedock.xyz/stream/orderbook). Vouchers and the closing DELETE go to this exact URL. A bare origin (e.g., https://api-b.routedock.xyz) is also accepted and resolved to the provider's streaming endpoint from its /.well-known/routedock.json manifest.",
         },
+        max_rate: {
+          type: 'string',
+          description:
+            'Required maximum USDC price per voucher (decimal string with at most 7 decimal places, e.g. "0.01"). Call quote_provider first to see the provider\'s advertised session rate. The session refuses to open without this ceiling so a provider cannot charge an unseen per-voucher rate.',
+        },
         initial_deposit: {
           type: 'string',
           description:
             "Amount in USDC you intend the channel to be funded with (e.g., \"1.0\"). RouteDock channels are pre-deployed and funded out-of-band before the agent runs — this is checked against the provider's advertised min_deposit as a safety guard, it does not itself move funds.",
         },
       },
-      required: ['url'],
+      required: ['url', 'max_rate'],
     },
     annotations: SPENDS,
   },
   {
     name: 'stream_session',
     description:
-      'Pull the next batch of streamed responses from a session opened with open_session. Each message sends a voucher and waits for the provider to acknowledge it. Call repeatedly to keep streaming, then call close_session to settle and release the channel.',
+      "Pull the next batch of streamed responses from a session opened with open_session. Each message sends a voucher and waits for the provider to acknowledge it. Returns the per-voucher rate, the amount spent by this call, and the session's cumulative spend. Call repeatedly to keep streaming, then call close_session to settle and release the channel.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -197,7 +202,7 @@ export const TOOLS: Tool[] = [
   {
     name: 'quote_provider',
     description:
-      "Get a provider's price without paying. Returns every payment mode the provider supports with its cost (per request, or per voucher with min_deposit for session modes) and deprecation/sunset flags. Call this before pay_for_data or open_session to choose a max_amount instead of guessing.",
+      "Get a provider's price without paying. Returns every payment mode the provider supports with its cost (per request, or per voucher with min_deposit for session modes) and deprecation/sunset flags. Call this before pay_for_data or open_session to choose a max_amount or max_rate instead of guessing.",
     inputSchema: {
       type: 'object',
       properties: {

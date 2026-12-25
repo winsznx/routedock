@@ -11,7 +11,7 @@ Node.js **22 or newer**, matching the supported runtime of all RouteDock npm pac
 This MCP server implements the thesis that base payment infrastructure should be built for machines, not humans. Instead of requiring every LLM agent to implement the full RouteDock SDK, agents can simply connect to this MCP server and use standardized tools:
 
 - `pay_for_data(url, max_amount)` - Pay for a single data request (optional `method`, `headers`, `body` for POST providers)
-- `open_session(url)` - Open a sustained MPP session for streaming
+- `open_session(url, max_rate)` - Open a sustained MPP session for streaming
 - `stream_session(channel_id)` - Pull streamed data from an open session
 - `close_session(channel_id)` - Settle and close an open session
 - `check_balance()` - Check wallet balance
@@ -86,10 +86,11 @@ Pay for a single data request from a RouteDock provider. Automatically selects t
 
 ### open_session
 
-Open a sustained MPP session for streaming data. Requires `COMMITMENT_SECRET`. RouteDock channels
-are pre-deployed and funded out-of-band before the agent runs, so `initial_deposit` is a safety
-check against the provider's `min_deposit`, not a fund transfer. Pass the returned `channel_id` to
-`stream_session` and `close_session` — the channel's collateral cannot be settled otherwise.
+Open a sustained MPP session for streaming data. Requires `COMMITMENT_SECRET` and a `max_rate`
+price ceiling. RouteDock channels are pre-deployed and funded out-of-band before the agent runs,
+so `initial_deposit` is a safety check against the provider's `min_deposit`, not a fund transfer.
+Pass the returned `channel_id` to `stream_session` and `close_session` — the channel's collateral
+cannot be settled otherwise.
 
 **Parameters:**
 - `url` (required): The provider's streaming endpoint, e.g. `https://api-b.routedock.xyz/stream/orderbook`.
@@ -98,9 +99,13 @@ check against the provider's `min_deposit`, not a fund transfer. Pass the return
   `/.well-known/routedock.json` and uses `endpoints.stream`, or the only endpoint if there is just one.
   The endpoint must be `GET` and on the same origin. If none qualifies, the call fails without opening
   a session and lists the manifest's endpoints so you can retry with a full URL.
+- `max_rate` (required): Maximum USDC price per voucher as a positive decimal string with at most 7
+  decimal places (e.g. `"0.01"`). Call `quote_provider` first to see the provider's advertised session
+  rate. `open_session` fails without opening a channel or signing a voucher when the manifest rate is
+  above this ceiling.
 - `initial_deposit` (optional): Amount in USDC you intend the channel to be funded with
 
-**Returns:** `channel_id`, open transaction hash, and `endpoint_url` (the URL the session streams from)
+**Returns:** `channel_id`, `rate` (the per-voucher price in USDC), open transaction hash, and `endpoint_url` (the URL the session streams from)
 
 ### stream_session
 
@@ -111,9 +116,10 @@ sends a voucher and waits for the provider's response.
 - `channel_id` (required): The `channel_id` returned by `open_session`
 - `max_messages` (optional): Maximum number of messages to pull in this call (1 to 50, default 1)
 
-**Returns:** The pulled messages. If a voucher fails partway through the batch (local spend cap
-reached, provider 4xx/5xx), the call still returns `isError: true` with the messages that were
-already paid for, plus `count` and `stats`, instead of discarding the batch.
+**Returns:** The pulled messages plus `rate`, `spent_this_call` (amount spent by this call),
+`total_spent` (the session's cumulative spend) and `stats`. If a voucher fails partway through the
+batch (local spend cap reached, provider 4xx/5xx), the call still returns `isError: true` with the
+messages that were already paid for and the same cost fields, instead of discarding the batch.
 
 ### close_session
 

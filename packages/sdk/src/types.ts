@@ -327,6 +327,11 @@ export interface SessionCloseResult {
  */
 export interface SessionStats {
   /**
+   * Per-voucher price in payment-asset decimal units (e.g. "0.0001"), as
+   * advertised by the provider's manifest for the session's selected mode.
+   */
+  rate: string
+  /**
    * Number of vouchers issued so far in this session (excludes vouchers
    * signed in an earlier session before resuming from a store).
    */
@@ -361,6 +366,15 @@ export const DEFAULT_MAX_SESSION_DURATION_MS = 3_600_000
 
 /** Options accepted by client.openSession() */
 export interface SessionOptions {
+  /**
+   * Maximum per-voucher rate in payment-asset decimal units (e.g. "0.001").
+   * When set, openSession() rejects with
+   * `RouteDockPolicyRejectError('max_rate_exceeded')` before opening a channel
+   * or signing a voucher if the manifest's rate for the selected mode is
+   * higher. A malformed value is rejected with
+   * `RouteDockPolicyRejectError('max_amount_invalid')`.
+   */
+  maxRate?: string
   /**
    * Per-call trust anchor: the payee (G...) this one call expects, overriding
    * the client-wide `expectedPayee`. Lets one agent bind each provider to its

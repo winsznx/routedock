@@ -103,7 +103,17 @@ function spyClient() {
     openSession: async (_url: string, options?: unknown) => {
       seen.openSession = options
       calls.openSession++
-      return { channelId: 'C1', openTxHash: 'TX' }
+      return {
+        channelId: 'C1',
+        openTxHash: 'TX',
+        stats: () => ({
+          rate: '0.0001',
+          vouchersIssued: 0,
+          currentCumulative: '0.0000000',
+          channelId: 'C1',
+          openTxHash: 'TX',
+        }),
+      }
     },
     getSpendStatus: async () => ({
       asset: 'USDC',
@@ -187,8 +197,15 @@ describe('pay_for_data / open_session bind the registered payee (#762)', () => {
     const { client, seen } = spyClient()
     const deps = depsFor(new FixedRegistry([record(honest.baseUrl)]), client)
 
-    await handleOpenSession({ url: `${honest.baseUrl}/stream` }, deps, 'SCOMMITMENT')
-    assert.deepEqual(seen.openSession, { expectedPayee: registeredPayee.publicKey() })
+    await handleOpenSession(
+      { url: `${honest.baseUrl}/stream`, max_rate: '0.01' },
+      deps,
+      'SCOMMITMENT',
+    )
+    assert.deepEqual(seen.openSession, {
+      maxRate: '0.01',
+      expectedPayee: registeredPayee.publicKey(),
+    })
   })
 
   it('open_session rejects a foreign-signed manifest before resolving the endpoint or calling openSession', async () => {
@@ -468,7 +485,7 @@ describe('fail-closed registry payee binding & health (#823)', () => {
     assert.equal(calls.pay, 0)
 
     const firstSession = await handleOpenSession(
-      { url: 'https://recovered.example.com/session' },
+      { url: 'https://recovered.example.com/session', max_rate: '0.01' },
       deps,
       commitmentSecret,
     )
