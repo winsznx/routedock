@@ -50,9 +50,16 @@ function buildWsProbeChallenge(): Challenge.Challenge {
   })
 }
 
+let capturedOnProgress: ((event: { type: 'signed'; cumulativeAmount: string }) => void) | null = null
+
 mock.module('@stellar/mpp/channel/client', {
   namedExports: {
-    stellar: { channel: () => ({}) },
+    stellar: {
+      channel: (opts: { onProgress?: (event: { type: 'signed'; cumulativeAmount: string }) => void }) => {
+        capturedOnProgress = opts.onProgress ?? null
+        return {}
+      },
+    },
   },
 })
 
@@ -77,7 +84,17 @@ mock.module('mppx/client', {
               intent: 'channel',
               request: { amount: '1000', channel: CHANNEL_CONTRACT },
             }),
-            { createCredential: async () => 'Payment fake-credential' },
+            {
+              createCredential: async (context) => {
+                if (context?.cumulativeAmount !== undefined) {
+                  capturedOnProgress?.({
+                    type: 'signed',
+                    cumulativeAmount: context.cumulativeAmount,
+                  })
+                }
+                return 'Payment fake-credential'
+              },
+            },
           )
           return new Response(JSON.stringify({ seq: fetchCallCount }), {
             status: 200,
@@ -114,6 +131,8 @@ const DEFAULT_ACCOUNT = {
   incrementSequenceNumber: () => undefined,
 }
 
+let prepareCommitmentAmounts: unknown[] = []
+
 function buildFakeSdk() {
   class FakeServer {
     constructor(_url: string) {}
@@ -134,6 +153,9 @@ function buildFakeSdk() {
   class FakeContract {
     constructor(_address: string) {}
     call(fn: string, ...args: unknown[]) {
+      if (fn === 'prepare_commitment') {
+        prepareCommitmentAmounts.push((args[0] as { __scval: unknown })?.__scval)
+      }
       return { __op: fn, args }
     }
   }
@@ -173,15 +195,21 @@ before(() => {
 
 const originalFetch = globalThis.fetch
 let deleteCallCount = 0
+let deleteBodies: Array<{ amount?: string; signature?: string }> = []
 
 beforeEach(() => {
   fetchCallCount = 0
   rawFetchCallCount = 0
   createCredentialCallCount = 0
   deleteCallCount = 0
+  prepareCommitmentAmounts = []
+  deleteBodies = []
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
     if (init?.method === 'DELETE') {
       deleteCallCount++
+      if (typeof init.body === 'string') {
+        deleteBodies.push(JSON.parse(init.body) as { amount?: string; signature?: string })
+      }
     }
     return new Response(JSON.stringify({ closeTxHash: `CLOSE_TX_HASH_${deleteCallCount}` }), {
       status: 200,
@@ -500,5 +528,70 @@ describe('SessionHandle.close() idempotency and WebSocket teardown (#726)', () =
     assert.equal(afterClose.done, true)
     assert.equal(deleteCallCount, 1)
     assert.equal(closeResult.closeTxHash, 'CLOSE_TX_HASH_1')
+  })
+})
+
+describe('MppSessionClient — resumed session close() (#818)', () => {
+  test('resume-then-close simulates prepare_commitment(5000) and sends amount 5000 without signing a new voucher', async () => {
+    const { Store } = await import('mppx')
+    const store = Store.memory()
+    await store.put(
+      `stellar:channel:client:stellar:testnet:${CHANNEL_CONTRACT}:cumulative`,
+      { amount: '5000' },
+    )
+
+    const handle = await openHandle({ store, maxDurationMs: 0 })
+    assert.deepEqual(handle.stats(), {
+      vouchersIssued: 0,
+      currentCumulative: '0.0005000',
+      resumedCumulative: '0.0005000',
+      channelId: CHANNEL_CONTRACT,
+      openTxHash: null,
+    })
+
+    const closeResult = await handle.close()
+    assert.equal(prepareCommitmentAmounts.length, 1)
+    assert.equal(prepareCommitmentAmounts[0], 5000n)
+    assert.equal(deleteBodies.length, 1)
+    assert.equal(deleteBodies[0]!.amount, '5000')
+    assert.ok(typeof deleteBodies[0]!.signature === 'string' && deleteBodies[0]!.signature.length > 0)
+    assert.deepEqual(closeResult, {
+      closeTxHash: 'CLOSE_TX_HASH_1',
+      totalPaid: '0.0005000',
+      vouchersIssued: 0,
+    })
+  })
+
+  test('resume-then-stream-then-close signs two rate-1000 vouchers on top of 5000 and closes at 7000', async () => {
+    const { Store } = await import('mppx')
+    const store = Store.memory()
+    await store.put(
+      `stellar:channel:client:stellar:testnet:${CHANNEL_CONTRACT}:cumulative`,
+      { amount: '5000' },
+    )
+
+    const handle = await openHandle({ store, maxDurationMs: 0 })
+    const iter = handle.stream()[Symbol.asyncIterator]()
+    await iter.next()
+    await iter.next()
+
+    assert.deepEqual(handle.stats(), {
+      vouchersIssued: 2,
+      currentCumulative: '0.0007000',
+      resumedCumulative: '0.0005000',
+      channelId: CHANNEL_CONTRACT,
+      openTxHash: null,
+    })
+
+    const closeResult = await handle.close()
+    assert.equal(prepareCommitmentAmounts.length, 1)
+    assert.equal(prepareCommitmentAmounts[0], 7000n)
+    assert.equal(deleteBodies.length, 1)
+    assert.equal(deleteBodies[0]!.amount, '7000')
+    assert.deepEqual(closeResult, {
+      closeTxHash: 'CLOSE_TX_HASH_1',
+      totalPaid: '0.0007000',
+      vouchersIssued: 2,
+    })
   })
 })

@@ -196,6 +196,27 @@ const client = new RouteDockClient({
   `vault_session_expired` (`#3`), `vault_daily_cap_exceeded` (`#4`),
   `vault_payee_not_allowed` (`#5`) or `vault_frozen` (`#9`).
 
+**Which facilitators accept agent-vault payments.** The vault's `__check_auth`
+publishes a `payment_authorized` event next to the asset's `transfer`, so the
+simulation of a vault payment carries one event that is not a transfer.
+
+| Facilitator | Vault payer (`C...`) |
+| --- | --- |
+| RouteDock local facilitator (testnet, or mainnet without `facilitatorApiKey`) | Accepted. Events emitted by the payer contract itself are ignored. Everything else is checked as before: exactly one `transfer`, emitted by the asset contract, with the expected from, to and amount. An event from any third contract is refused. |
+| `@x402/stellar` `ExactStellarScheme` used directly | Refused: `invalid_exact_stellar_payload_event_not_transfer`. |
+| OpenZeppelin hosted facilitator (`https://channels.openzeppelin.com/x402`, used on mainnet when `facilitatorApiKey` is set) | Refused: `invalid_exact_stellar_payload_event_not_transfer`. Its verifier refuses any non-transfer contract event (`relayer-plugin-x402-facilitator`, `src/stellar/utils.ts`, checked at commit `310480b`, 2026-11-03). |
+
+A mainnet provider that wants to take vault payments has to leave
+`facilitatorApiKey` unset, so the local facilitator settles with the payee key.
+
+Fee limit: the local facilitator pays up to 50,000 stroops for a `G...` payer
+(the upstream default, unchanged) and up to 1,000,000 stroops (0.1 XLM) for a
+contract payer. Using mainnet's fee settings, a typical vault payment costs about
+30,000 stroops. About once a month (every ~500,000 ledgers), one payment also
+extends the vault instance's and the payee allowlist entry's TTL, and that
+payment costs about 330,000 stroops. The 1,000,000 limit leaves room for rent
+to rise as network state grows.
+
 ## Provider Usage
 
 ```ts
@@ -218,6 +239,18 @@ app.use('/price', routedock({
   },
 }))
 ```
+
+### Request bodies and response types
+
+The payment middleware never reads the request body. It verifies the payment from the method, URL and headers only, and leaves the body stream untouched for whatever parses it next, so paid `POST` routes get their input whatever the mounting order:
+
+- **Express:** `express.json()`, `express.raw()`, `multer` and other parsers work mounted before or after `routedock()`. Mounting them after it means unpaid requests are rejected without being parsed.
+- **Fastify:** `routedockFastify` runs in an `onRequest` hook, before Fastify parses the body, so register content-type parsers as usual (`addContentTypeParser` included); the route sees `request.body` as it would without payments.
+- **Hono:** read the body in the route with `c.req.json()`, `c.req.formData()` and so on.
+
+The only header a settled payment adds to the route's response is `Payment-Receipt`. The route keeps full control of `Content-Type` and `Content-Length`: `res.json()` and Fastify's object serialization send `application/json`, and a route that sets its own type keeps it, on a first payment and on an idempotent replay alike.
+
+The `mpp-session` close (`DELETE`) is answered by the middleware itself. It reads its `{ amount, signature }` JSON body from `req.body` when a parser ran first, or from the request stream when none did.
 
 ## Session Lifecycle Hooks
 
@@ -804,6 +837,8 @@ function ActivityFeed({ channelId }: { channelId: string }) {
 | `useTxLog(filter?)` | `TxLogRow[]` (newest first) | `supabase` |
 
 For `useRouteDockClient`, scalar config (including `expectedPayee`, `spendCap.endpointCaps`, `retryPolicy` and `vault` string/scalar values) is compared by value; `preSignHook`, `spendStore`, `logger`, `retryPolicy.onRetry`, `retryPolicy.logger` and `vault.agentSecret` (when passed as a `Keypair`) are keyed by identity, so memoize those in the caller to keep the client stable across renders.
+
+When `spendStore` is omitted, `useRouteDockClient` retains a default `InMemorySpendStore` per `(network, wallet)` across client rebuilds within the mounted hook, so changing `expectedPayee`, `logger`, or `endpointCaps` preserves today's accumulated spend. The default cap is still **in-memory per page load**: reloading the page or mounting a separate client tree resets it to zero, so inject a durable `spendStore` (or enforce limits on-chain with `AgentVault`) for anything stronger.
 
 React is a peer dependency — install `react@^18` (or `^19`) in your app.
 
