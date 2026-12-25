@@ -225,7 +225,7 @@ import { routedock } from '@routedock/routedock/provider'
 
 const app = express()
 
-app.use('/price', routedock({
+app.use(routedock({
   modes: ['x402', 'mpp-charge'],
   pricing: { x402: '0.001', 'mpp-charge': '0.0008' },
   asset: 'USDC',
@@ -238,7 +238,10 @@ app.use('/price', routedock({
     console.log(`settled: ${mode} ${amount} USDC — ${txHash}`)
   },
 }))
+app.get('/price', (_req, res) => res.json({ price: '42' }))
 ```
+
+Mount the middleware at the app root. Clients fetch `/.well-known/routedock.json` from the provider's origin, and the middleware only serves it when the request reaches it at that exact path. The Express middleware answers `/health` the same way. The Hono adapter has no `/health` route.
 
 ### Request bodies and response types
 
@@ -257,7 +260,7 @@ The `mpp-session` close (`DELETE`) is answered by the middleware itself. It read
 For `mpp-session` mode, the middleware exposes three hooks that fire at each stage of the payment channel lifecycle:
 
 ```ts
-app.use('/stream', routedock({
+app.use(routedock({
   modes: ['mpp-session'],
   pricing: { 'mpp-session': { rate: '0.0001', channelContract: CHANNEL_CONTRACT } },
   asset: 'USDC',
@@ -293,6 +296,7 @@ app.use('/stream', routedock({
     }).eq('channel_id', channelId)
   },
 }))
+app.get('/stream', (_req, res) => res.json({ price: '42' }))
 ```
 
 | Hook | When it fires | On-chain? |
@@ -303,8 +307,9 @@ app.use('/stream', routedock({
 
 ## Running a provider in production
 
-The `routedockHono` defaults — `InMemorySeenTxStore` for `seenTxStore` and
-`Store.memory()` for `sessionStore` — are only safe in a single long-lived
+The defaults on every adapter — `routedockHono`, Express `routedock()`, and
+`routedockFastify()` — are `InMemorySeenTxStore` for `seenTxStore` and
+`Store.memory()` for `sessionStore`, and are only safe in a single long-lived
 process. Any runtime that can route requests to different isolates or
 processes (Cloudflare Workers, Deno Deploy, Lambda@Edge, or even a
 multi-instance Node deployment) needs the durable stores below, or an agent
@@ -367,6 +372,35 @@ voucher N+1 can land in different isolates entirely.
 > `SupabaseSessionStore` (in `packages/sdk/src/store/SessionStore.ts`), which
 > is a separate interface over the Supabase `sessions` table used for
 > dashboards and reconciliation. Don't confuse the two.
+
+All three adapters accept the same option. For a multi-instance Node
+deployment, pass one shared durable store to every Express and Fastify
+instance:
+
+```ts
+import express from 'express'
+import Fastify from 'fastify'
+import { routedock } from '@routedock/routedock/provider'
+import { routedockFastify } from '@routedock/routedock/provider/fastify'
+import { Store } from '@stellar/mpp/channel/server'
+
+// durableStore is your strongly consistent backend (Postgres, Redis, ...).
+const sessionStore = Store.from({
+  get: (key) => durableStore.get(key),
+  put: (key, value) => durableStore.put(key, value),
+  delete: (key) => durableStore.delete(key),
+})
+
+const app = express()
+app.use(routedock({ ...providerOptions, sessionStore }))
+
+const fastify = Fastify()
+await fastify.register(routedockFastify({ ...providerOptions, sessionStore }))
+```
+
+mppx's channel store expects read-your-writes consistency, so use a strongly
+consistent backend (Postgres, Redis, or a Durable Object) rather than
+eventually consistent object storage.
 
 On Cloudflare Workers, back it with a Durable Object per channel so voucher
 reads and writes serialize through one instance:
@@ -440,13 +474,30 @@ Wire the binding and migration in `wrangler.jsonc`:
 }
 ```
 
-**Limitation:** the Durable Object persists the `@stellar/mpp` channel store
-only. `routedockHono` still tracks `lastCumulativeAmount`, `voucherCount`,
-`lastSignatureHex` and `sessionPayerAddress` in closure scope, so if the
-instance is evicted mid-session those reset, and the close path falls back to
-the client-supplied amount and signature. Moving them into the same durable
-store is tracked separately — check the current state of that work before
-relying on it.
+### Restart and DELETE close safety
+
+All three adapters persist the last voucher they verified to `sessionStore`
+under `routedock:session:voucher:<channelFactory>`: amount, signature, payer,
+voucher count and session-open flag. That write happens only after mppx has
+verified the voucher, so a crafted header cannot overwrite it. After a
+restart, a rebuilt handler reloads the record from the shared store instead of
+starting empty.
+
+The `DELETE` close path is shared across `routedockHono`, Express `routedock()`
+and `routedockFastify()`, and never broadcasts below the highest verified
+voucher:
+
+- mppx's own cumulative entry (`stellar:channel:cumulative:<channelFactory>`)
+  in `sessionStore` is a hard floor. A `DELETE` below it gets HTTP 409 and no
+  `channelClose` call, even when the routedock voucher record is missing.
+- Otherwise the handler closes at the higher of the stored verified record and
+  the client-supplied amount, preferring the provider's verified signature.
+- When neither a verified voucher record nor a stored cumulative entry exists,
+  a positive client-supplied amount is refused with HTTP 409 instead of being
+  trusted. Reconcile the highest signed voucher (for example from
+  `sessions.last_signature`) before closing, or configure a durable
+  `sessionStore` so verified state survives restarts. A body-less `DELETE`
+  with no prior vouchers still answers `{ closeTxHash: null }`.
 
 ### Orphaned sessions and reconciliation
 
