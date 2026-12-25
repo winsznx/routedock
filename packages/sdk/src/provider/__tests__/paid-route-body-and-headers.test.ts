@@ -63,11 +63,15 @@ const channelStellar = Object.assign(
   (o: never) => slowVerify(actualChannel.stellar.channel(o) as never, () => 'voucher-ref'),
   { channel: (o: never) => slowVerify(actualChannel.stellar.channel(o) as never, () => 'voucher-ref') },
 )
+let closeCalls: Array<{ amount: bigint; signature: Uint8Array }> = []
 mock.module('@stellar/mpp/channel/server', {
   namedExports: {
     ...actualChannel,
     stellar: channelStellar,
-    close: async () => 'mock-close-tx-hash',
+    close: async (opts: { amount: bigint; signature: Uint8Array }) => {
+      closeCalls.push({ amount: opts.amount, signature: opts.signature })
+      return 'mock-close-tx-hash'
+    },
   },
 })
 
@@ -80,6 +84,7 @@ const commitment = Keypair.random()
 
 type Mode = Extract<PaymentMode, 'mpp-charge' | 'mpp-session'>
 type Adapter = 'express-before-parser' | 'express-after-parser' | 'fastify' | 'hono'
+type SessionStore = NonNullable<Parameters<typeof routedock>[0]['sessionStore']>
 
 function providerOptions(mode: Mode) {
   const pricing =
@@ -117,11 +122,11 @@ const sha = (buf: Uint8Array) => createHash('sha256').update(buf).digest('hex')
  *   GET  /csv     → sets its own text/csv type
  *   POST /raw     → hashes the unparsed body (octet-stream or multipart)
  */
-async function startExpress(mode: Mode, parserFirst: boolean): Promise<Server> {
+async function startExpress(mode: Mode, parserFirst: boolean, sessionStore?: SessionStore): Promise<Server> {
   const app = express()
   const jsonOnly = express.json({ type: 'application/json' })
   if (parserFirst) app.use(jsonOnly)
-  app.use(routedock(providerOptions(mode)))
+  app.use(routedock({ ...providerOptions(mode), ...(sessionStore ? { sessionStore } : {}) }))
   if (!parserFirst) app.use(jsonOnly)
   app.get('/object', (_req, res) => { res.json({ ok: true }) })
   app.post('/echo', (req, res) => { res.json({ received: req.body ?? null }) })
@@ -133,9 +138,11 @@ async function startExpress(mode: Mode, parserFirst: boolean): Promise<Server> {
   return listen(createServer(app))
 }
 
-async function startFastify(mode: Mode): Promise<Server> {
+async function startFastify(mode: Mode, sessionStore?: SessionStore): Promise<Server> {
   const app = Fastify()
-  await app.register(routedockFastify(providerOptions(mode)))
+  await app.register(
+    routedockFastify({ ...providerOptions(mode), ...(sessionStore ? { sessionStore } : {}) }),
+  )
   app.addContentTypeParser(
     ['application/octet-stream', 'multipart/form-data'],
     { parseAs: 'buffer' },
@@ -152,9 +159,9 @@ async function startFastify(mode: Mode): Promise<Server> {
   return app.server
 }
 
-async function startHono(mode: Mode): Promise<Server> {
+async function startHono(mode: Mode, sessionStore?: SessionStore): Promise<Server> {
   const app = new Hono()
-  app.use('*', routedockHono(providerOptions(mode)))
+  app.use('*', routedockHono({ ...providerOptions(mode), ...(sessionStore ? { sessionStore } : {}) }))
   app.get('/object', (c) => c.json({ ok: true }))
   app.post('/echo', async (c) => c.json({ received: await c.req.json() }))
   app.get('/csv', (c) => c.body('a,b\n1,2\n', 200, { 'Content-Type': 'text/csv' }))
@@ -188,12 +195,12 @@ function listen(server: Server): Promise<Server> {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)))
 }
 
-function start(adapter: Adapter, mode: Mode): Promise<Server> {
+function start(adapter: Adapter, mode: Mode, sessionStore?: SessionStore): Promise<Server> {
   switch (adapter) {
-    case 'express-before-parser': return startExpress(mode, false)
-    case 'express-after-parser': return startExpress(mode, true)
-    case 'fastify': return startFastify(mode)
-    case 'hono': return startHono(mode)
+    case 'express-before-parser': return startExpress(mode, false, sessionStore)
+    case 'express-after-parser': return startExpress(mode, true, sessionStore)
+    case 'fastify': return startFastify(mode, sessionStore)
+    case 'hono': return startHono(mode, sessionStore)
   }
 }
 
@@ -255,8 +262,10 @@ for (const mode of MODES) {
     describe(`#830 ${adapter}, ${mode}`, () => {
       let server: Server
       let url: string
+      let sessionStore: SessionStore | null = null
       before(async () => {
-        server = await start(adapter, mode)
+        sessionStore = mode === 'mpp-session' ? actualChannel.Store.memory() : null
+        server = await start(adapter, mode, sessionStore ?? undefined)
         url = baseUrl(server)
       })
       after(async () => {
@@ -339,16 +348,29 @@ for (const mode of MODES) {
       }
 
       if (mode === 'mpp-session' && adapter !== 'hono') {
-        it('DELETE close still reads the voucher from its body', async () => {
+        it('DELETE close reads the voucher from its body when verified state exists', async () => {
+          await sessionStore!.put(`stellar:channel:cumulative:${TEST_CHANNEL_CONTRACT}`, {
+            amount: '5000000',
+          })
+          await sessionStore!.put(`routedock:session:voucher:${TEST_CHANNEL_CONTRACT}`, {
+            amount: '5000000',
+            signature: 'ab'.repeat(64),
+            payer: null,
+            voucherCount: 1,
+            sessionOpened: true,
+          })
+          closeCalls = []
           const res = await fetch(`${url}/echo`, {
             method: 'DELETE',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ amount: '5000000', signature: 'ab'.repeat(64) }),
+            body: JSON.stringify({ amount: '6000000', signature: 'cd'.repeat(64) }),
             signal: AbortSignal.timeout(TIMEOUT_MS),
           })
           const text = await res.text()
           assert.equal(res.status, 200, text)
           assert.deepEqual(JSON.parse(text), { closeTxHash: 'mock-close-tx-hash' })
+          assert.equal(closeCalls.length, 1)
+          assert.equal(closeCalls[0]!.amount, 6000000n, 'the higher body amount must be read')
         })
       }
     })

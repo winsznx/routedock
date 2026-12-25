@@ -6,7 +6,7 @@ import { createMppSessionHandler } from './MppSessionHandler.js'
 import type { RouteDockManifest, PaymentMode } from '../types.js'
 import { signManifest } from '../manifest/sign.js'
 import type { SeenTxStore } from './SeenTxStore.js'
-import type { OrphanedSessionInfo } from './MppSessionHandler.js'
+import type { MppSessionHandlerOptions, OrphanedSessionInfo } from './MppSessionHandler.js'
 import type { RouteDockLogger } from '../internal/logger.js'
 import type { VaultSettlementConfig } from '../internal/vaultConfig.js'
 
@@ -53,6 +53,12 @@ export interface RouteDockMiddlewareOptions {
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
   /** Idle timeout (ms) after which an mpp-session is flagged orphaned. */
   idleTimeoutMs?: number
+  /**
+   * Persistent store backing mpp-session channel state and verified voucher
+   * state. Defaults to a per-handler in-memory store; supply a durable store
+   * so verified vouchers survive restarts and are shared across instances.
+   */
+  sessionStore?: MppSessionHandlerOptions['sessionStore']
   /**
    * Idempotency store shared by the x402 and mpp-charge handlers to dedupe
    * duplicate settlement on agent retries. Defaults to per-handler in-memory.
@@ -163,6 +169,7 @@ export function routedock(opts: RouteDockMiddlewareOptions): RequestHandler {
           ...(opts.onCallbackError ? { onCallbackError: opts.onCallbackError } : {}),
           ...(opts.onOrphaned ? { onOrphaned: opts.onOrphaned } : {}),
           ...(opts.idleTimeoutMs != null ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
+          ...(opts.sessionStore ? { sessionStore: opts.sessionStore } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
           ...(opts.vaultSettlement ? { vaultSettlement: opts.vaultSettlement } : {}),
         }),
