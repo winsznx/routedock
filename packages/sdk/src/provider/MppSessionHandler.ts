@@ -21,6 +21,11 @@ import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { hexToBytes } from '../internal/encoding.js'
 import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
 import { readJsonBodyOnce, toBodylessFetchRequest } from './internal/nodeFetchRequest.js'
+import {
+  readStoredCumulative,
+  resolveSessionDelete,
+  voucherRecordKey as buildVoucherRecordKey,
+} from './internal/sessionClose.js'
 
 /** Store shape extended with optional atomic update operation. */
 export type ChannelStore = MppxStore.Store & {
@@ -93,6 +98,12 @@ export interface MppSessionHandlerOptions {
   assetContract?: string
   manifest: RouteDockManifest
   commitmentPublicKey: string
+  /**
+   * Persistent store backing mpp-session channel state and handler state.
+   * Defaults to an in-memory store per handler; supply a durable store so
+   * verified voucher state survives restarts and is shared across instances.
+   */
+  sessionStore?: Store.Store | undefined
   onSettled?: (txHash: string, totalPaid: string, mode: string, payer: string | null) => Promise<void>
   onSessionOpen?: (channelId: string, payer: string | null) => Promise<void>
   onVoucher?: (channelId: string, voucherIndex: number, cumulativeAmount: string, signature: string) => Promise<void>
@@ -124,13 +135,13 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
   const rateHuman = opts.rate
   const payeeKeypair = Keypair.fromSecret(opts.payeeSecretKey)
   const logger = resolveLogger(opts.logger)
-  const voucherRecordKey = `routedock:session:voucher:${opts.channelFactory}`
+  const voucherRecordKey = buildVoucherRecordKey(opts.channelFactory)
   // Kept after a clean close, and deliberately NOT cleared by the DELETE
   // reset, so a retried close can be answered from the settlement this handler
   // already broadcast instead of closing the channel twice (#819).
   const closeRecordKey = `routedock:session:close:${opts.channelFactory}`
 
-  const innerStore = Store.memory()
+  const innerStore = opts.sessionStore ?? Store.memory()
 
   // The last voucher mppx actually verified — amount, its signature, and the
   // payer it named. Only `commit` (called after a successful verify) may set
@@ -164,16 +175,11 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     if (typeof idleTimer.unref === 'function') idleTimer.unref()
   }
 
-  // Unlike the Hono adapter, `innerStore` here is always a fresh
-  // `Store.memory()` created inside this closure (there is no
-  // `sessionStore` option to inject an externally-owned store) — so it does
-  // NOT survive this handler being evicted and recreated; `record` and
-  // `innerStore` are lost together. This re-read only protects against
-  // `record` and `innerStore` disagreeing within a single handler's
-  // lifetime, which the current code never lets happen (both are cleared
-  // together on DELETE) — kept for parity with the Hono adapter and as a
-  // defensive read against future changes, not as a claim that it survives
-  // eviction. Never overwrites an in-memory record that is already set.
+  // `record` lives only in this handler instance's memory. A restarted or
+  // rebuilt handler (or a different instance sharing the configured
+  // `sessionStore`) loses it even though `commit` persisted it — so any path
+  // that reads `record` must first try to reload it from the store. Never
+  // overwrites an in-memory record that is already set.
   async function loadPersistedRecord(): Promise<VerifiedVoucherRecord | null> {
     if (record) return record
     try {
@@ -346,7 +352,6 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
         const priorClose = await loadClosedRecord()
         const body = (await readJsonBodyOnce(req)) as { amount?: string; signature?: string } | undefined
         const bodyAmount = body?.amount ? BigInt(body.amount) : 0n
-        const recordAmount = record?.amount ?? 0n
 
         // Already settled: a retried DELETE carries the same body amount
         // against a record the first close reset to zero. Replay the recorded
@@ -361,17 +366,18 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
           clearIdleTimer()
           return
         }
-        let closeAmount: bigint
-        let closeSig: string
-        if (bodyAmount > recordAmount) {
-          closeAmount = bodyAmount
-          closeSig = body?.signature ?? record?.signature ?? ''
-        } else {
-          closeAmount = recordAmount
-          closeSig = record?.signature ?? ''
+
+        const storedCumulative = await readStoredCumulative(innerStore, opts.channelFactory)
+        const decision = resolveSessionDelete({ record, storedCumulative, body })
+
+        if (decision.action === 'conflict') {
+          res.status(409).json({ closeTxHash: null, error: decision.error })
+          return
         }
 
-        if (closeAmount > 0n && closeSig) {
+        if (decision.action === 'close') {
+          const closeAmount = decision.amount
+          const closeSig = decision.signature
           const closePayer = record?.payer ?? null
           const vouchersClosed = voucherCount
           let closeTxHash: string
@@ -390,6 +396,11 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
               // answer 409 so the client stops instead of polling a 500 (#819).
               clearIdleTimer()
               settledCleanly = true
+              sessionOpened = false
+              voucherCount = 0
+              orphanFlagged = false
+              record = null
+              await innerStore.delete(voucherRecordKey)
               res.status(409).json({
                 error: 'channel_closed',
                 message: 'channel is already closed on-chain',
