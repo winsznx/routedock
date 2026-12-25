@@ -19,10 +19,10 @@ import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import {
   InMemorySeenTxStore,
   paymentIdempotencyKey,
-  checkSettlementReplay,
-  recordSettlement,
+  SETTLEMENT_RETRY_AFTER_SECONDS,
   type SeenTxStore,
 } from './SeenTxStore.js'
+import { runSettlementClaim } from './internal/settlementFlow.js'
 import { readSettleResult } from '../internal/settleResult.js'
 import { createLocalFacilitator } from './internal/localFacilitator.js'
 
@@ -49,6 +49,11 @@ export interface X402HandlerOptions {
    * retries the same signed payment. Defaults to a per-handler in-memory store.
    */
   seenTxStore?: SeenTxStore
+  /**
+   * How long a duplicate request waits for an in-flight settlement before
+   * answering 503 with `Retry-After`. Defaults to `SETTLEMENT_WAIT_TIMEOUT_MS`.
+   */
+  settlementWaitTimeoutMs?: number
   /** Log sink for internal error paths. Defaults to a console-backed logger. */
   logger?: RouteDockLogger
 }
@@ -169,107 +174,111 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
           payTo: requirements.payTo,
         },
       )
-      if (idempotencyKey) {
-        const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
-        if (replayCheck.kind === 'spent') {
-          res.status(402).json({ error: 'Payment already used' })
-          return
-        }
-        if (replayCheck.kind === 'replay') {
-          if (replayCheck.record.headers) {
-            for (const [k, val] of Object.entries(replayCheck.record.headers)) {
-              res.setHeader(k, val)
-            }
+      const flow = await runSettlementClaim<{ txHash: string; payerAddress: string | null }>(
+        seenTxStore,
+        idempotencyKey,
+        { logger, label: '[x402]', onCallbackError: opts.onCallbackError, ...(opts.settlementWaitTimeoutMs !== undefined ? { waitTimeoutMs: opts.settlementWaitTimeoutMs } : {}) },
+        async () => {
+          const payload = decodePaymentSignatureHeader(paymentHeader)
+          // Extract payer public key defensively from the decoded x402 payload.
+          // In the @x402/stellar ExactStellarScheme, the payer's G... address is at
+          // payload.authorization.credentials[0].publicKey (StrKey-encoded G...).
+          // Fall back to null if the path is absent — non-fatal for settlement.
+          let payerAddress: string | null = null
+          try {
+            const creds = (
+              payload as unknown as {
+                authorization?: {
+                  credentials?: Array<{ publicKey?: string }>
+                }
+              }
+            ).authorization?.credentials
+            const key = Array.isArray(creds) ? creds[0]?.publicKey : undefined
+            payerAddress = extractPayerAddress(key)
+          } catch {
+            // non-fatal
           }
-          next()
-          return
-        }
-      }
 
-      const payload = decodePaymentSignatureHeader(paymentHeader)
-      let txHash: string | null = null
-      // Extract payer public key defensively from the decoded x402 payload.
-      // In the @x402/stellar ExactStellarScheme, the payer's G... address is at
-      // payload.authorization.credentials[0].publicKey (StrKey-encoded G...).
-      // Fall back to null if the path is absent — non-fatal for settlement.
-      let payerAddress: string | null = null
-      try {
-        const creds = (
-          payload as unknown as {
-            authorization?: {
-              credentials?: Array<{ publicKey?: string }>
+          let txHash: string
+          let paymentResponseHeader: string
+          if (ozServer) {
+            const settleResult = await ozServer.settlePayment(payload, requirements)
+            const outcome = readSettleResult(settleResult)
+            if (!outcome.ok) {
+              await respondPaymentRequired('Payment settlement failed', outcome.reason)
+              return { kind: 'failed' }
             }
+            txHash = outcome.txHash
+            paymentResponseHeader = encodePaymentResponseHeader(
+              settleResult as Parameters<typeof encodePaymentResponseHeader>[0],
+            )
+          } else {
+            const verifyResult = await localFacilitator.verify(
+              payload as Parameters<typeof localFacilitator.verify>[0],
+              requirements,
+            )
+            if (!verifyResult.isValid) {
+              // Same shape as a settlement failure: 402 + fresh requirements + reason,
+              // so a protocol-following client can retry or report why it was refused.
+              await respondPaymentRequired(
+                'Payment verification failed',
+                (verifyResult as { invalidReason?: string }).invalidReason,
+              )
+              return { kind: 'failed' }
+            }
+            const settleResult = await localFacilitator.settle(
+              payload as Parameters<typeof localFacilitator.settle>[0],
+              requirements,
+            )
+            const outcome = readSettleResult(settleResult)
+            if (!outcome.ok) {
+              await respondPaymentRequired('Payment settlement failed', outcome.reason)
+              return { kind: 'failed' }
+            }
+            txHash = outcome.txHash
+            paymentResponseHeader = encodePaymentResponseHeader(
+              settleResult as Parameters<typeof encodePaymentResponseHeader>[0],
+            )
           }
-        ).authorization?.credentials
-        const key = Array.isArray(creds) ? creds[0]?.publicKey : undefined
-        payerAddress = extractPayerAddress(key)
-      } catch {
-        // non-fatal
-      }
 
-      if (ozServer) {
-        const settleResult = await ozServer.settlePayment(payload, requirements)
-        const outcome = readSettleResult(settleResult)
-        if (!outcome.ok) {
-          await respondPaymentRequired('Payment settlement failed', outcome.reason)
-          return
-        }
-        txHash = outcome.txHash
-        res.setHeader(
-          'X-Payment-Response',
-          encodePaymentResponseHeader(
-            settleResult as Parameters<typeof encodePaymentResponseHeader>[0],
-          ),
-        )
-      } else {
-        const verifyResult = await localFacilitator.verify(
-          payload as Parameters<typeof localFacilitator.verify>[0],
-          requirements,
-        )
-        if (!verifyResult.isValid) {
-          // Same shape as a settlement failure: 402 + fresh requirements + reason,
-          // so a protocol-following client can retry or report why it was refused.
-          await respondPaymentRequired(
-            'Payment verification failed',
-            (verifyResult as { invalidReason?: string }).invalidReason,
-          )
-          return
-        }
-        const settleResult = await localFacilitator.settle(
-          payload as Parameters<typeof localFacilitator.settle>[0],
-          requirements,
-        )
-        const outcome = readSettleResult(settleResult)
-        if (!outcome.ok) {
-          await respondPaymentRequired('Payment settlement failed', outcome.reason)
-          return
-        }
-        txHash = outcome.txHash
-        res.setHeader(
-          'X-Payment-Response',
-          encodePaymentResponseHeader(
-            settleResult as Parameters<typeof encodePaymentResponseHeader>[0],
-          ),
-        )
-      }
+          res.setHeader('X-Payment-Response', paymentResponseHeader)
+          return {
+            kind: 'settled',
+            record: {
+              txHash,
+              headers: { 'X-Payment-Response': paymentResponseHeader },
+              createdAt: Date.now(),
+            },
+            value: { txHash, payerAddress },
+          }
+        },
+      )
 
-      // Record the settlement so a retry of this exact payment is deduped.
-      if (idempotencyKey) {
-        const headers: Record<string, string> = {}
-        const paymentResponse = res.getHeader('X-Payment-Response')
-        if (typeof paymentResponse === 'string') {
-          headers['X-Payment-Response'] = paymentResponse
-        }
-        await recordSettlement(
-          seenTxStore,
-          idempotencyKey,
-          { txHash, headers, createdAt: Date.now() },
-          { logger, label: '[x402]', onCallbackError: opts.onCallbackError },
-        )
+      if (flow.kind === 'spent') {
+        res.status(402).json({ error: 'Payment already used' })
+        return
       }
+      if (flow.kind === 'replay') {
+        if (flow.record.headers) {
+          for (const [k, val] of Object.entries(flow.record.headers)) {
+            res.setHeader(k, val)
+          }
+        }
+        next()
+        return
+      }
+      if (flow.kind === 'pending') {
+        res
+          .status(503)
+          .setHeader('Retry-After', String(SETTLEMENT_RETRY_AFTER_SECONDS))
+          .json({ error: 'Payment settlement in progress' })
+        return
+      }
+      if (flow.kind === 'failed') return
 
+      const { txHash, payerAddress } = flow.value
       if (txHash && opts.onSettled) {
-        Promise.resolve().then(() => opts.onSettled!(txHash!, opts.amount, 'x402', payerAddress)).catch(err => {
+        Promise.resolve().then(() => opts.onSettled!(txHash, opts.amount, 'x402', payerAddress)).catch(err => {
           logger('error', '[x402] onSettled callback error', { error: err })
           opts.onCallbackError?.(err, 'onSettled')
         })

@@ -65,6 +65,11 @@ export interface RouteDockMiddlewareOptions {
    */
   seenTxStore?: SeenTxStore
   /**
+   * How long a duplicate request waits for an in-flight settlement before
+   * answering 503 with `Retry-After`. Defaults to `SETTLEMENT_WAIT_TIMEOUT_MS`.
+   */
+  settlementWaitTimeoutMs?: number
+  /**
    * Structured log sink for every adapter diagnostic (settlement errors,
    * callback failures, orphaned sessions). Defaults to a console-backed logger.
    */
@@ -121,6 +126,9 @@ export function routedock(opts: RouteDockMiddlewareOptions): RequestHandler {
           ...(opts.onSettled ? { onSettled: opts.onSettled } : {}),
           ...(opts.onCallbackError ? { onCallbackError: opts.onCallbackError } : {}),
           ...(opts.seenTxStore ? { seenTxStore: opts.seenTxStore } : {}),
+          ...(opts.settlementWaitTimeoutMs !== undefined
+            ? { settlementWaitTimeoutMs: opts.settlementWaitTimeoutMs }
+            : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
         }),
       )
@@ -141,6 +149,9 @@ export function routedock(opts: RouteDockMiddlewareOptions): RequestHandler {
           ...(opts.onSettled ? { onSettled: opts.onSettled } : {}),
           ...(opts.onCallbackError ? { onCallbackError: opts.onCallbackError } : {}),
           ...(opts.seenTxStore ? { seenTxStore: opts.seenTxStore } : {}),
+          ...(opts.settlementWaitTimeoutMs !== undefined
+            ? { settlementWaitTimeoutMs: opts.settlementWaitTimeoutMs }
+            : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
         }),
       )

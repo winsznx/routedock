@@ -68,8 +68,92 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'sessions.reconcile_attempts is missing';
   END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'settlements'
+      AND column_name = 'claim_expires_at'
+  ) THEN
+    RAISE EXCEPTION 'settlements.claim_expires_at is missing';
+  END IF;
+  IF to_regprocedure('public.begin_settlement(text, integer)') IS NULL THEN
+    RAISE EXCEPTION 'begin_settlement(text, integer) is missing';
+  END IF;
+  IF to_regprocedure('public.release_settlement(text)') IS NULL THEN
+    RAISE EXCEPTION 'release_settlement(text) is missing';
+  END IF;
 END
 $$;
+SQL
+}
+
+assert_settlement_claim() {
+  local key="__routedock_claim_check_$$"
+  local out1 out2 owners second reclaimed takeover settled_claim
+
+  run_sql "Verifying settlement claim atomicity" <<SQL
+DELETE FROM settlements WHERE key LIKE '__routedock_claim_check_%';
+SQL
+
+  # Two truly concurrent claims on one key: exactly one caller may own it.
+  out1="$(mktemp)"
+  out2="$(mktemp)"
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtA \
+    -c "SELECT pg_sleep(0.05)" \
+    -c "SELECT begin_settlement('${key}', 60000)" >"$out1" &
+  local p1=$!
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtA \
+    -c "SELECT pg_sleep(0.05)" \
+    -c "SELECT begin_settlement('${key}', 60000)" >"$out2" &
+  local p2=$!
+  wait "$p1"
+  wait "$p2"
+  owners="$(cat "$out1" "$out2" | grep -c '^t$' || true)"
+  rm -f "$out1" "$out2"
+  if [[ "$owners" -ne 1 ]]; then
+    echo "expected exactly one settlement claim owner, got $owners" >&2
+    exit 1
+  fi
+
+  second="$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc \
+    "SELECT begin_settlement('${key}', 60000)")"
+  if [[ "$second" != "f" ]]; then
+    echo "a live settlement claim was handed to a second caller" >&2
+    exit 1
+  fi
+
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc \
+    "SELECT release_settlement('${key}')" >/dev/null
+  reclaimed="$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc \
+    "SELECT begin_settlement('${key}', 60000)")"
+  if [[ "$reclaimed" != "t" ]]; then
+    echo "release_settlement did not free the claim" >&2
+    exit 1
+  fi
+
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc \
+    "SELECT release_settlement('${key}')" >/dev/null
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc \
+    "SELECT begin_settlement('${key}', 50)" >/dev/null
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc "SELECT pg_sleep(0.15)" >/dev/null
+  takeover="$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc \
+    "SELECT begin_settlement('${key}', 60000)")"
+  if [[ "$takeover" != "t" ]]; then
+    echo "an expired settlement claim was not recoverable" >&2
+    exit 1
+  fi
+
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc \
+    "INSERT INTO settlements (key, tx_hash, status) VALUES ('${key}_settled', 'tx', 'settled')
+     ON CONFLICT (key) DO UPDATE SET status = 'settled', tx_hash = 'tx'" >/dev/null
+  settled_claim="$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtAc \
+    "SELECT begin_settlement('${key}_settled', 60000)")"
+  if [[ "$settled_claim" != "f" ]]; then
+    echo "a completed settlement was claimable" >&2
+    exit 1
+  fi
+
+  run_sql "Cleaning up settlement claim checks" <<SQL
+DELETE FROM settlements WHERE key LIKE '__routedock_claim_check_%';
 SQL
 }
 
@@ -80,6 +164,7 @@ apply_all() {
   done
   run_sql "Applying seed.sql" -f "$SEED_FILE"
   assert_schema
+  assert_settlement_claim
 }
 
 reapply_new() {
@@ -108,6 +193,7 @@ reapply_new() {
     done
   fi
   assert_schema
+  assert_settlement_claim
 }
 
 case "${1:-}" in

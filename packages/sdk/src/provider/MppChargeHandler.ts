@@ -10,10 +10,10 @@ import { base64ToUtf8 } from '../internal/encoding.js'
 import {
   InMemorySeenTxStore,
   paymentIdempotencyKey,
-  checkSettlementReplay,
-  recordSettlement,
+  SETTLEMENT_RETRY_AFTER_SECONDS,
   type SeenTxStore,
 } from './SeenTxStore.js'
+import { runSettlementClaim } from './internal/settlementFlow.js'
 import { resolveAssetContract } from '../internal/assetUtils.js'
 import { filterReplayHeaders, pickPaymentHeaders } from './internal/paymentHeaders.js'
 import { toBodylessFetchRequest } from './internal/nodeFetchRequest.js'
@@ -42,6 +42,11 @@ export interface MppChargeHandlerOptions {
    * retries the same signed charge. Defaults to a per-handler in-memory store.
    */
   seenTxStore?: SeenTxStore
+  /**
+   * How long a duplicate request waits for an in-flight settlement before
+   * answering 503 with `Retry-After`. Defaults to `SETTLEMENT_WAIT_TIMEOUT_MS`.
+   */
+  settlementWaitTimeoutMs?: number
   /** Log sink for internal error paths. Defaults to a console-backed logger. */
   logger?: RouteDockLogger
 }
@@ -125,6 +130,33 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
           payTo: recipient,
         },
       )
+      const flow = await runSettlementClaim<string | undefined>(
+        seenTxStore,
+        idempotencyKey,
+        { logger, label: '[mpp-charge]', onCallbackError: opts.onCallbackError, ...(opts.settlementWaitTimeoutMs !== undefined ? { waitTimeoutMs: opts.settlementWaitTimeoutMs } : {}) },
+        async () => {
+          const fetchReq = MppxRequest.fromNodeListener(req, res)
+          // `mppx['stellar/charge']` — method key is `name/intent`
+          const handler = (
+            mppx as unknown as {
+              'stellar/charge': (
+                opts: { amount: string; currency: string; recipient: string; description?: string },
+              ) => (input: globalThis.Request) => Promise<{ status: 402 | 200; challenge?: globalThis.Response; withReceipt?: (r: globalThis.Response) => globalThis.Response }>
+            }
+          )['stellar/charge']
+          const result = await handler({
+            amount: amountHumanReadable,
+            currency: assetContract,
+            recipient,
+            description: opts.manifest.name,
+          })(fetchReq)
+
+          if (result.status === 402) {
+            const challenge = result.challenge!
+            res.status(402)
+            challenge.headers.forEach((v: string, k: string) => res.setHeader(k, v))
+            res.send(await challenge.text())
+            return { kind: 'failed' }
       if (idempotencyKey) {
         const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
         if (replayCheck.kind === 'spent') {
@@ -135,11 +167,14 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
           for (const [k, val] of Object.entries(filterReplayHeaders(replayCheck.record.headers))) {
             res.setHeader(k, val)
           }
-          next()
-          return
-        }
-      }
 
+          // status 200 — payment verified
+          const receipt = result.withReceipt!(new Response(''))
+          const receiptHeaders: Record<string, string> = {}
+          receipt.headers.forEach((v: string, k: string) => {
+            res.setHeader(k, v)
+            receiptHeaders[k] = v
+          })
       // Never hand mppx the live body stream: the route's parser still needs it.
       const fetchReq = toBodylessFetchRequest(req, res)
       // `mppx['stellar/charge']` — method key is `name/intent`
@@ -157,14 +192,37 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
         description: opts.manifest.name,
       })(fetchReq)
 
-      if (result.status === 402) {
-        const challenge = result.challenge!
-        res.status(402)
-        challenge.headers.forEach((v: string, k: string) => res.setHeader(k, v))
-        res.send(await challenge.text())
+          // Extract tx hash from receipt headers if available
+          const receiptHeader = receipt.headers.get('payment-receipt')
+          let reference: string | undefined
+          if (receiptHeader) {
+            try {
+              const parsed = JSON.parse(
+                base64ToUtf8(receiptHeader),
+              ) as { reference?: string }
+              reference = parsed.reference
+            } catch {
+              // non-fatal — receipt is opaque/unparseable
+            }
+          }
+
+          return {
+            kind: 'settled',
+            record: { txHash: reference ?? null, headers: receiptHeaders, createdAt: Date.now() },
+            value: reference,
+          }
+        },
+      )
+
+      if (flow.kind === 'spent') {
+        res.status(402).json({ error: 'Payment already used' })
         return
       }
-
+      if (flow.kind === 'replay') {
+        if (flow.record.headers) {
+          for (const [k, val] of Object.entries(flow.record.headers)) {
+            res.setHeader(k, val)
+          }
       // status 200 — payment verified. Copy only the payment headers: the
       // placeholder Response carries a Content-Type that would override the
       // route's own (#830).
@@ -184,20 +242,21 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
         } catch {
           // non-fatal — receipt is opaque/unparseable
         }
+        next()
+        return
       }
-
-      // Record the settlement so a retry of this exact charge is deduped.
-      if (idempotencyKey) {
-        await recordSettlement(
-          seenTxStore,
-          idempotencyKey,
-          { txHash: reference ?? null, headers: receiptHeaders, createdAt: Date.now() },
-          { logger, label: '[mpp-charge]', onCallbackError: opts.onCallbackError },
-        )
+      if (flow.kind === 'pending') {
+        res
+          .status(503)
+          .setHeader('Retry-After', String(SETTLEMENT_RETRY_AFTER_SECONDS))
+          .json({ error: 'Payment settlement in progress' })
+        return
       }
+      if (flow.kind === 'failed') return
 
+      const reference = flow.value
       if (reference && opts.onSettled) {
-        Promise.resolve().then(() => opts.onSettled!(reference!, opts.amount, 'mpp-charge', payerAddress)).catch(err => {
+        Promise.resolve().then(() => opts.onSettled!(reference, opts.amount, 'mpp-charge', payerAddress)).catch(err => {
           logger('error', '[mpp-charge] onSettled callback error', { error: err })
           opts.onCallbackError?.(err, 'onSettled')
         })

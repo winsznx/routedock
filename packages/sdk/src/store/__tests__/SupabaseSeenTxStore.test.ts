@@ -10,8 +10,9 @@ interface MockOptions {
     tx_hash: string | null
     headers: Record<string, string> | null
     created_at?: string
+    status?: string
   } | null
-  rpcData?: number | null
+  rpcData?: number | boolean | null
   rpcError?: string
 }
 
@@ -81,6 +82,20 @@ describe('SupabaseSeenTxStore', () => {
     })
   })
 
+  it('ignores a pending (in-flight) claim row', async () => {
+    const store = new SupabaseSeenTxStore(
+      mockSupabase({
+        data: {
+          tx_hash: null,
+          headers: null,
+          created_at: '2026-09-01T12:00:00.000Z',
+          status: 'pending',
+        },
+      }).client,
+    )
+    assert.equal(await store.get('key1'), undefined)
+  })
+
   it('returns txHash as null when the row has no tx_hash', async () => {
     const store = new SupabaseSeenTxStore(
       mockSupabase({
@@ -116,6 +131,8 @@ describe('SupabaseSeenTxStore', () => {
         tx_hash: 'hash1',
         headers: { 'x-test': 'val' },
         created_at: new Date(createdAt).toISOString(),
+        status: 'settled',
+        claim_expires_at: null,
       },
     ])
   })
@@ -152,6 +169,51 @@ describe('SupabaseSeenTxStore', () => {
     await assert.rejects(() => store.claimReplay('key1'), {
       name: 'RouteDockNetworkError',
       message: /SupabaseSeenTxStore\.claimReplay failed/,
+    })
+  })
+
+  it('begin calls begin_settlement with the key and ttl', async () => {
+    const { client, rpcCalls } = mockSupabase({ rpcData: true })
+    const store = new SupabaseSeenTxStore(client)
+    assert.equal(await store.begin('key1', 120_000), true)
+    assert.deepEqual(rpcCalls, [
+      { fn: 'begin_settlement', args: { p_key: 'key1', p_ttl_ms: 120_000 } },
+    ])
+  })
+
+  it('begin returns false when another caller owns the claim', async () => {
+    const store = new SupabaseSeenTxStore(mockSupabase({ rpcData: false }).client)
+    assert.equal(await store.begin('key1', 120_000), false)
+    const nullStore = new SupabaseSeenTxStore(mockSupabase({ rpcData: null }).client)
+    assert.equal(await nullStore.begin('key1', 120_000), false)
+  })
+
+  it('begin throws RouteDockNetworkError when the RPC errors', async () => {
+    const store = new SupabaseSeenTxStore(
+      mockSupabase({ rpcError: 'function begin_settlement(text, integer) does not exist' }).client,
+    )
+    await assert.rejects(() => store.begin('key1', 120_000), {
+      name: 'RouteDockNetworkError',
+      message: /SupabaseSeenTxStore\.begin failed/,
+    })
+  })
+
+  it('release calls release_settlement for the key', async () => {
+    const { client, rpcCalls } = mockSupabase({})
+    const store = new SupabaseSeenTxStore(client)
+    await store.release('key1')
+    assert.deepEqual(rpcCalls, [
+      { fn: 'release_settlement', args: { p_key: 'key1' } },
+    ])
+  })
+
+  it('release throws RouteDockNetworkError when the RPC errors', async () => {
+    const store = new SupabaseSeenTxStore(
+      mockSupabase({ rpcError: 'function release_settlement(text) does not exist' }).client,
+    )
+    await assert.rejects(() => store.release('key1'), {
+      name: 'RouteDockNetworkError',
+      message: /SupabaseSeenTxStore\.release failed/,
     })
   })
 })
