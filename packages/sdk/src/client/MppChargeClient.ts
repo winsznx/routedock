@@ -102,9 +102,9 @@ export class MppChargeClient {
       // and `onChallenge` never ran: no credential was created, so nothing was
       // signed. That is a free path under the same origin (or a route outside
       // the paywall), not a payment, so it reports amount '0' and txHash null,
-      // the same shape X402Client returns for a free path, and RouteDockClient
-      // releases the spend reservation instead of charging the manifest price
-      // against the caps. See #817.
+      // the same shape X402Client returns for a free path, and sets `paid: false`
+      // so RouteDockClient releases the spend reservation instead of charging
+      // the manifest price against the caps. See #817.
       const signed = signedAmount
       const paid = signed !== undefined
       const txHash = readSettlementHash(response)
@@ -119,6 +119,7 @@ export class MppChargeClient {
         txHash,
         mode: 'mpp-charge',
         amount,
+        paid,
         timestamp: Date.now(),
       }
     }, this.retryPolicy)

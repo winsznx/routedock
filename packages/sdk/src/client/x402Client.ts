@@ -147,8 +147,8 @@ export class X402Client {
     }, this.retryPolicy)
 
     if (probe.kind === 'free') {
-      // Nothing was signed, so this is not a payment: paid:false and amount '0'
-      // let RouteDockClient.pay() release the spend reservation. The body goes
+      // Nothing was signed, so this is not a payment: `paid: false` and amount
+      // '0' let RouteDockClient.pay() release the spend reservation. The body goes
       // through readPaymentResponse so a free text/CSV/HTML route returns its
       // payload with contentType instead of a JSON parse error (#817).
       const freeBody = await readPaymentResponse(probe.response)
@@ -157,6 +157,7 @@ export class X402Client {
         txHash: null,
         mode: 'x402',
         amount: '0',
+        paid: false,
         timestamp: Date.now(),
       }
     }
@@ -280,12 +281,6 @@ export class X402Client {
     const body = await readPaymentResponse(settled, {
       txHash, mode: 'x402', amount: signedAmount,
     })
-    return {
-      ...body,
-      txHash,
-      mode: 'x402',
-      amount: signedAmount,
-      timestamp: Date.now(),
-    }
+    return { ...body, txHash, mode: 'x402', amount: signedAmount, paid: true, timestamp: Date.now() }
   }
 }

@@ -216,6 +216,7 @@ describe('MppChargeClient — success path', () => {
     const result = await client.pay('https://provider.test/price', buildManifest())
     assert.equal(result.mode, 'mpp-charge')
     assert.equal(result.amount, '0.0008')
+    assert.equal(result.paid, true)
     assert.deepEqual(result.data, { ok: true })
     assert.equal(typeof result.timestamp, 'number')
   })
@@ -262,6 +263,7 @@ describe('MppChargeClient — unchallenged 2xx is not a payment (#817)', () => {
 
     assert.equal(result.amount, '0')
     assert.equal(result.txHash, null)
+    assert.equal(result.paid, false)
     assert.equal(result.mode, 'mpp-charge')
     assert.deepEqual(result.data, { ok: true })
     // Nothing was signed: the charge manifest price must not be reported as
@@ -274,9 +276,11 @@ describe('MppChargeClient — unchallenged 2xx is not a payment (#817)', () => {
     const client = new MppChargeClient(Keypair.random(), 'testnet')
     const result = await client.pay('https://provider.test/price', buildManifest())
 
-    // The header is still surfaced, but nothing was signed, so the manifest
-    // price is not charged against the caps.
+    // The header is still surfaced, but nothing was signed, so paid is false
+    // and the manifest price is not charged against the caps.
     assert.equal(result.amount, '0')
+    assert.equal(result.txHash, TX_HASH_ABC123)
+    assert.equal(result.paid, false)
   })
 })
 
