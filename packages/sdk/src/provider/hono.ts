@@ -900,12 +900,16 @@ function createMppSessionHandlerState(
           // On Node the 'finish' event above is authoritative.
           if (outgoing) return
           const res = ctx.res
-          // Nothing left to send. A 101 must also never be rebuilt, and Hono
-          // discards a HEAD body without reading it.
-          if (!res.body || res.status === 101 || c.req.raw.method === 'HEAD') {
+          // A 101 is the mpp-session-ws upgrade handshake: keep the guard armed
+          // for the life of the connection, as on main.
+          if (res.status === 101) return
+          // Nothing left to send. Hono discards a HEAD body without reading it.
+          if (!res.body || c.req.raw.method === 'HEAD') {
             detach()
             return
           }
+          // A body someone else already locked cannot be wrapped.
+          if (res.body.locked) return
           // Elsewhere the only completion signal is the body being consumed.
           ctx.res = new Response(trackBody(res.body, detach), res)
         },
