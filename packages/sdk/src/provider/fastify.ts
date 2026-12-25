@@ -8,7 +8,7 @@ import { createMppSessionHandler } from './MppSessionHandler.js'
 import { signManifest } from '../manifest/sign.js'
 import type { RouteDockManifest, PaymentMode } from '../types.js'
 import type { SeenTxStore } from './SeenTxStore.js'
-import type { OrphanedSessionInfo } from './MppSessionHandler.js'
+import type { MppSessionHandlerOptions, OrphanedSessionInfo } from './MppSessionHandler.js'
 import type { RouteDockLogger } from '../internal/logger.js'
 import type { VaultSettlementConfig } from '../internal/vaultConfig.js'
 
@@ -33,6 +33,12 @@ export interface RouteDockFastifyOptions {
   onCallbackError?: (err: unknown, cbName: string) => void
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
   idleTimeoutMs?: number
+  /**
+   * Persistent store backing mpp-session channel state and verified voucher
+   * state. Defaults to a per-handler in-memory store; supply a durable store
+   * so verified vouchers survive restarts and are shared across instances.
+   */
+  sessionStore?: MppSessionHandlerOptions['sessionStore']
   seenTxStore?: SeenTxStore
   /**
    * Structured log sink for every adapter diagnostic (settlement errors,
@@ -273,6 +279,7 @@ export function routedockFastify(opts: RouteDockFastifyOptions): FastifyPluginAs
           ...(opts.onCallbackError ? { onCallbackError: opts.onCallbackError } : {}),
           ...(opts.onOrphaned ? { onOrphaned: opts.onOrphaned } : {}),
           ...(opts.idleTimeoutMs != null ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
+          ...(opts.sessionStore ? { sessionStore: opts.sessionStore } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
           ...(opts.vaultSettlement ? { vaultSettlement: opts.vaultSettlement } : {}),
         }),
