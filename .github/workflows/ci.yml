@@ -55,12 +55,12 @@ jobs:
           for test_file in "${tests[@]}"; do
             echo "==> Running $test_file"
             output="$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -X -qAt -f "$test_file")"
-            printf '%s\\n' "$output"
+            printf '%s\n' "$output"
             if grep -Eq '^not ok([[:space:]]|$)' <<< "$output"; then
               echo "::error::pgTAP assertions failed in $test_file"
               exit 1
             fi
-            if ! grep -Eq '^1\\.\\.[0-9]+' <<< "$output"; then
+            if ! grep -Eq '^1\.\.[0-9]+' <<< "$output"; then
               echo "::error::pgTAP test $test_file did not emit a TAP plan"
               exit 1
             fi

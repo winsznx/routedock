@@ -199,7 +199,7 @@ describe('registerProvider', () => {
 
     assert.equal(existing.writes().map((call) => call.op).join(), 'upsert')
     assert.equal(warnings.length, 1)
-    assert.match(warnings[0]!, /database guard will clear providers\\.verified/)
+    assert.ok(warnings[0]!.includes('database guard will clear providers.verified'))
     assert.match(warnings[0]!, /re-verify this provider/)
   })
 
