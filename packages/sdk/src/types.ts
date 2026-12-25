@@ -224,6 +224,13 @@ export interface PaymentResult {
   mode: PaymentMode
   /** Amount paid in the payment asset (decimal string) */
   amount: string
+  /**
+   * Whether this call was a real payment. Both `X402Client` and
+   * `MppChargeClient` set it: `true` after a signed payment, `false` when a 2xx
+   * answered without a payment challenge (a free path). `RouteDockClient`
+   * releases the spend reservation only when this is `false`.
+   */
+  paid?: boolean
   /** Unix timestamp (ms) when the payment completed */
   timestamp: number
 }
