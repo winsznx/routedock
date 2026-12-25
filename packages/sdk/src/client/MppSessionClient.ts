@@ -222,9 +222,6 @@ export class MppSessionClient {
     const agentPublicKey = this.keypair.publicKey()
     const agentKeypair = this.keypair
 
-    let currentCumulative = 0n
-    let vouchersIssued = 0
-
     // ── Per-voucher challenge guard ─────────────────────────────────────────
     // The provider authors the 402 challenge and the channel client signs the
     // cumulative amount it contains, so an unchecked challenge lets a provider
@@ -242,11 +239,12 @@ export class MppSessionClient {
     }
 
     const store = options?.store
+    const defaultStoreNetworkId = this.network === 'mainnet' ? STELLAR_PUBNET : STELLAR_TESTNET
     // Next cumulative this client is willing to sign. null until the first
-    // challenge seeds it (from the store when one is configured).
+    // challenge seeds it (or seeded immediately when a store is supplied).
     let reservedCumulative: bigint | null = null
-    // Memoized first-challenge store read, so concurrent vouchers share one
-    // round-trip and cannot both seed from a stale baseline.
+    // Memoized store read, so concurrent vouchers or open-time seeding share
+    // one lookup and cannot seed from a stale baseline.
     let storeSeed: Promise<bigint> | undefined
 
     const seedFromStore = (networkId: string, channel: string): Promise<bigint> => {
@@ -267,6 +265,16 @@ export class MppSessionClient {
       })
       return storeSeed
     }
+
+    const resumedCumulativeStroops = store
+      ? await seedFromStore(defaultStoreNetworkId, channelFactory)
+      : 0n
+    if (store) {
+      reservedCumulative = resumedCumulativeStroops
+    }
+
+    let currentCumulative = resumedCumulativeStroops
+    let vouchersIssued = 0
 
     /**
      * Validates a provider challenge and reserves the next cumulative amount.
@@ -498,10 +506,10 @@ export class MppSessionClient {
       openTxHash: null,
 
       /**
-       * Live session snapshot. vouchersIssued and currentCumulative are both
-       * updated by the channel client's onProgress when a voucher is signed, so
-       * a stats() call immediately after a yield always reflects everything
-       * consumed so far, and a retried voucher is never counted twice.
+       * Live session snapshot. `vouchersIssued` counts vouchers signed by this
+       * handle, `resumedCumulative` holds any prior cumulative seeded from
+       * `options.store`, and `currentCumulative` is the combined channel total
+       * that `close()` settles on-chain.
        */
       stats() {
         return {
@@ -509,6 +517,7 @@ export class MppSessionClient {
           // Same conversion as SessionCloseResult.totalPaid so a per-session
           // sub-cap can be compared against stats().currentCumulative directly.
           currentCumulative: (Number(currentCumulative) / 1e7).toFixed(7),
+          resumedCumulative: (Number(resumedCumulativeStroops) / 1e7).toFixed(7),
           channelId: channelFactory,
           openTxHash: null,
         }

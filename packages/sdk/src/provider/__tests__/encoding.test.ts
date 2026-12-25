@@ -48,6 +48,19 @@ describe('hexToBytes', () => {
     assert.throws(() => hexToBytes('abc'), /even length/)
   })
 
+  it('throws on non-hex characters instead of decoding them to wrong bytes', () => {
+    // parseInt('1g', 16) === 1 and parseInt('zz', 16) is NaN (stored as 0),
+    // so these used to decode silently to [0x01, 0x02] and [0x00].
+    assert.throws(() => hexToBytes('1g2h'), /non-hex character/)
+    assert.throws(() => hexToBytes('zz'), /non-hex character/)
+    assert.throws(() => hexToBytes('0xde a'), /non-hex character/)
+    assert.throws(() => hexToBytes('+1-2'), /non-hex character/)
+  })
+
+  it('accepts uppercase hex digits', () => {
+    assert.deepEqual([...hexToBytes('DEADBEEF')], [0xde, 0xad, 0xbe, 0xef])
+  })
+
   it('round-trips a 64-byte ed25519-style signature', () => {
     const bytes = new Uint8Array(64).map((_, i) => i)
     const hex = Buffer.from(bytes).toString('hex')

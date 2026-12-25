@@ -101,3 +101,61 @@ describe('InMemorySpendStore — scopes (#763)', () => {
     assert.equal(await store.read(), null)
   })
 })
+
+describe('InMemorySpendStore.update() (#815)', () => {
+  const rec = (totalMicros: string): DailySpend => ({
+    date: '2026-06-26',
+    totalMicros,
+    endpoints: { 'https://api.example.com': totalMicros },
+  })
+
+  it('creates state from null, returns defensive copies, and accumulates sequentially across concurrent calls', async () => {
+    const store = new InMemorySpendStore({ warn: false })
+    const results = await Promise.all(
+      [1n, 2n, 3n, 4n].map((delta) =>
+        store.update((prev) => {
+          const base = prev ? BigInt(prev.totalMicros) : 0n
+          return {
+            date: '2026-06-26',
+            totalMicros: (base + delta).toString(),
+            endpoints: {},
+          }
+        }, 'testnet:W1:USDC'),
+      ),
+    )
+
+    assert.equal(results[3]?.totalMicros, '10')
+    results[3]!.totalMicros = '999'
+    assert.equal((await store.read('testnet:W1:USDC'))?.totalMicros, '10')
+  })
+
+  it('leaves state unchanged when fn returns undefined', async () => {
+    const store = new InMemorySpendStore({ warn: false })
+    assert.equal(await store.update(() => undefined, 's'), null)
+    assert.equal(await store.read('s'), null)
+
+    await store.write(rec('500'), 's')
+    const res = await store.update((prev) => {
+      assert.equal(prev?.totalMicros, '500')
+      prev!.totalMicros = '999'
+      return undefined
+    }, 's')
+    assert.equal(res?.totalMicros, '500')
+    assert.equal((await store.read('s'))?.totalMicros, '500')
+  })
+
+  it('leaves state unchanged and propagates when fn throws', async () => {
+    const store = new InMemorySpendStore({ warn: false })
+    await store.write(rec('500'), 's')
+
+    await assert.rejects(
+      store.update((prev) => {
+        prev!.totalMicros = '999'
+        throw new Error('cap_exceeded')
+      }, 's'),
+      /cap_exceeded/,
+    )
+
+    assert.equal((await store.read('s'))?.totalMicros, '500')
+  })
+})
