@@ -17,21 +17,26 @@ import express from 'express'
 import type { Request, Response } from 'express'
 import {
   Account,
+  Address,
   Keypair,
   Networks,
+  nativeToScVal,
   scValToNative,
   StrKey,
   Transaction,
   TransactionBuilder,
+  xdr,
 } from '@stellar/stellar-sdk'
 import type { RouteDockManifest } from '../../types.js'
 import type { RouteDockLogLevel, RouteDockLogFields } from '../../internal/logger.js'
+import { signSettlementVaultBinding } from '../../internal/settlementVault.js'
 
 const payeeKeypair = Keypair.random()
 const commitKeypair = Keypair.random()
 const payerKeypair = Keypair.random()
 // `new Contract()` rejects account (G...) addresses, so mint a contract id.
 const VAULT = StrKey.encodeContract(Keypair.random().rawPublicKey())
+const OTHER_VAULT = StrKey.encodeContract(Keypair.random().rawPublicKey())
 
 const ASSET_CONTRACT = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA'
 const CHANNEL_CONTRACT = 'CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUCAH'
@@ -84,6 +89,8 @@ mock.module('../mppCompatibility.js', {
 interface RpcState {
   urls: string[]
   getAccountCalls: string[]
+  simulatedCalls: Array<{ contractId: string; fn: string }>
+  allowlistedVaults: Set<string>
   preparedTx: Transaction | null
   sentTx: Transaction | null
   sendStatus: 'PENDING' | 'ERROR'
@@ -94,6 +101,8 @@ interface RpcState {
 const rpc: RpcState = {
   urls: [],
   getAccountCalls: [],
+  simulatedCalls: [],
+  allowlistedVaults: new Set(),
   preparedTx: null,
   sentTx: null,
   sendStatus: 'PENDING',
@@ -104,6 +113,8 @@ const rpc: RpcState = {
 function resetRpc(): void {
   rpc.urls = []
   rpc.getAccountCalls = []
+  rpc.simulatedCalls = []
+  rpc.allowlistedVaults = new Set()
   rpc.preparedTx = null
   rpc.sentTx = null
   rpc.sendStatus = 'PENDING'
@@ -115,6 +126,32 @@ class MockSorobanServer {
   async getAccount(publicKey: string): Promise<Account> {
     rpc.getAccountCalls.push(publicKey)
     return new Account(publicKey, '0')
+  }
+  async simulateTransaction(tx: Transaction): Promise<unknown> {
+    const parsed = TransactionBuilder.fromXDR(tx.toXDR(), Networks.TESTNET)
+    const op = parsed.operations[0] as unknown as {
+      func?: {
+        invokeContract(): {
+          contractAddress(): xdr.ScAddress
+          functionName(): string | Buffer
+        }
+      }
+    }
+    const invoke = op.func?.invokeContract()
+    assert.ok(invoke, 'simulated operation should be a contract call')
+    const rawName = invoke.functionName()
+    const contractId = Address.fromScAddress(invoke.contractAddress()).toString()
+    rpc.simulatedCalls.push({
+      contractId,
+      fn: typeof rawName === 'string' ? rawName : Buffer.from(rawName).toString(),
+    })
+    return {
+      result: {
+        retval: rpc.allowlistedVaults.has(contractId)
+          ? nativeToScVal(1_000_000n, { type: 'i128' })
+          : xdr.ScVal.scvVoid(),
+      },
+    }
   }
   async prepareTransaction(tx: Transaction): Promise<Transaction> {
     rpc.preparedTx = tx
@@ -249,7 +286,7 @@ function deleteClose(url: string) {
  * fields, then return the contract function name and args of the only
  * operation. Built (non-parsed) operations leave `func` unpopulated.
  */
-function hostCall(tx: Transaction): { fn: string; args: unknown[] } {
+function hostCall(tx: Transaction): { contractId: string; fn: string; args: unknown[] } {
   const parsed = TransactionBuilder.fromXDR(tx.toXDR(), Networks.TESTNET)
   assert.equal(parsed.operations.length, 1, 'exactly one operation expected')
 
@@ -262,14 +299,25 @@ function hostCall(tx: Transaction): { fn: string; args: unknown[] } {
   const func = op.func
   assert.ok(func, 'operation should carry a host function')
   const invoke = func.invokeContract() as unknown as {
+    contractAddress(): xdr.ScAddress
     functionName(): string | Buffer
     args(): Array<Parameters<typeof scValToNative>[0]>
   }
   const rawName = invoke.functionName()
   return {
+    contractId: Address.fromScAddress(invoke.contractAddress()).toString(),
     fn: typeof rawName === 'string' ? rawName : Buffer.from(rawName).toString(),
     args: invoke.args().map(a => scValToNative(a)),
   }
+}
+
+function signedVault(vault: string, signer: Keypair = payerKeypair) {
+  const binding = signSettlementVaultBinding(signer, {
+    network: 'testnet',
+    channelId: CHANNEL_CONTRACT,
+    vault,
+  })
+  return { settlementVault: binding.vault, settlementVaultSignature: binding.signature }
 }
 
 afterEach(() => {
@@ -424,6 +472,71 @@ describe('routedock (Express) — vault session settlement on clean close', () =
         (l) => l.level === 'warn' && l.message.includes('deprecated'),
       )
       assert.ok(warning, `expected a deprecation warning, got ${JSON.stringify(logs)}`)
+    } finally {
+      await close()
+    }
+  })
+
+  it('#given a payer-signed session vault #when the session closes #then the record is built for that vault after an allowlist simulation', async () => {
+    resetRpc()
+    rpc.allowlistedVaults = new Set([VAULT])
+
+    const { url, commit, close } = await makeServer()
+    try {
+      await commit({
+        payload: {
+          amount: '5000',
+          signature: 'ff'.repeat(32),
+          ...signedVault(VAULT),
+        },
+        source: payerKeypair.publicKey(),
+      })
+
+      const res = await deleteClose(url)
+      assert.equal(res.status, 200)
+
+      await waitFor(() => rpc.sentTx !== null, 'the session-vault settlement to be sent')
+
+      assert.deepEqual(rpc.simulatedCalls, [{ contractId: VAULT, fn: 'allowlist_sub_cap' }])
+      const { contractId, fn, args } = hostCall(rpc.preparedTx!)
+      assert.equal(contractId, VAULT)
+      assert.equal(fn, 'record_session_settlement')
+      assert.deepEqual(args, [
+        CHANNEL_CONTRACT,
+        payerKeypair.publicKey(),
+        payeeKeypair.publicKey(),
+        5000n,
+        1,
+      ])
+    } finally {
+      await close()
+    }
+  })
+
+  it('#given a session vault not signed by the payer #when the session closes #then no record transaction is built', async () => {
+    resetRpc()
+    rpc.allowlistedVaults = new Set([VAULT])
+
+    const { url, commit, close } = await makeServer({
+      vaultSettlement: { contract: OTHER_VAULT },
+    })
+    try {
+      await commit({
+        payload: {
+          amount: '5000',
+          signature: 'ff'.repeat(32),
+          ...signedVault(VAULT, Keypair.random()),
+        },
+        source: payerKeypair.publicKey(),
+      })
+
+      const res = await deleteClose(url)
+      assert.equal(res.status, 200)
+
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      assert.equal(rpc.urls.length, 0, 'an unverified vault must not reach the RPC')
+      assert.equal(rpc.preparedTx, null)
+      assert.equal(rpc.sentTx, null)
     } finally {
       await close()
     }

@@ -1,8 +1,14 @@
 import type { RouteDockLogger } from './logger.js'
 
 /**
- * Explicit provider configuration for recording `session_settled` on the
- * agent vault after a clean mpp-session close.
+ * Explicit single-tenant provider configuration for recording
+ * `session_settled` on an agent vault after a clean mpp-session close.
+ *
+ * Sessions normally name their own vault with `SessionOptions.settlementVault`
+ * (a payer-signed binding carried on the session-open credential), which the
+ * provider verifies per session. This option is an override for deployments
+ * serving one agent whose sessions do not name a vault; it is ignored when the
+ * session itself names one.
  *
  * This replaced the old `process.env.AGENT_VAULT_CONTRACT` read inside the
  * provider handlers: Workers have no `process.env` without `nodejs_compat`,
@@ -10,7 +16,7 @@ import type { RouteDockLogger } from './logger.js'
  * never read. Passing the contract in as an option works on every runtime.
  */
 export interface VaultSettlementConfig {
-  /** Agent vault contract id (C...) whose `record_session_settlement` entry point records the session. */
+  /** Single-tenant agent vault contract id (C...) whose `record_session_settlement` entry point records the session. */
   contract: string
   /** Soroban RPC endpoint override; defaults to the public endpoint for the configured network. */
   rpcUrl?: string

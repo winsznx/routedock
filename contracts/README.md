@@ -93,6 +93,8 @@ This mechanism gives users notice before the enforcement code changes. It does *
 
 `record_session_settlement(channel_id, payer, payee, cumulative_amount, voucher_count)` emits `session_settled`. It is signed by the allowlisted `payee`, not the admin.
 
+The vault's allowlist proves a payee may record, not that a channel belongs to this vault's agent. Providers therefore select the vault per session from a payer-signed `settlementVault` binding carried on the session-open credential, verify that signature against the channel payer off-chain, and simulate `allowlist_sub_cap(payee)` before calling this entry point. A provider configured with one vault for a single tenant may still act as an override when a session names none. On a retry, `SettlementAlreadyRecorded` (error code 17) is safe to treat as idempotent success.
+
 - **Frozen vaults reject it.** The call fails with `ContractFrozen` before any auth check, so freeze stops settlement records as well as agent transfers.
 - **Once per channel.** A persistent per-`channel_id` marker (its TTL tracks the instance TTL) makes a second call for the same channel fail with `SettlementAlreadyRecorded` (error code 17, appended after the existing codes 1-16) and emit nothing. Because the marker is keyed by `channel_id` alone, whichever allowlisted payee records a channel first owns that channel's record.
 - **Instance TTL.** The call bumps the instance TTL after its auth check, like the admin entrypoints.

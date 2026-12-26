@@ -14,21 +14,26 @@ import assert from 'node:assert/strict'
 import { Hono } from 'hono'
 import {
   Account,
+  Address,
   Keypair,
   Networks,
+  nativeToScVal,
   scValToNative,
   StrKey,
   Transaction,
   TransactionBuilder,
+  xdr,
 } from '@stellar/stellar-sdk'
 import type { RouteDockManifest } from '../../types.js'
 import type { RouteDockLogLevel, RouteDockLogFields } from '../../internal/logger.js'
+import { signSettlementVaultBinding } from '../../internal/settlementVault.js'
 
 const payeeKeypair = Keypair.random()
 const commitKeypair = Keypair.random()
 const payerKeypair = Keypair.random()
 // `new Contract()` rejects account (G...) addresses, so mint a contract id.
 const VAULT = StrKey.encodeContract(Keypair.random().rawPublicKey())
+const OTHER_VAULT = StrKey.encodeContract(Keypair.random().rawPublicKey())
 
 const ASSET_CONTRACT = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA'
 const CHANNEL_CONTRACT = 'CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUCAH'
@@ -81,8 +86,12 @@ mock.module('../mppCompatibility.js', {
 interface RpcState {
   urls: string[]
   getAccountCalls: string[]
+  simulatedCalls: Array<{ contractId: string; fn: string }>
+  allowlistedVaults: Set<string>
   preparedTx: Transaction | null
+  preparedTxs: Transaction[]
   sentTx: Transaction | null
+  prepareError: string | undefined
   sendStatus: 'PENDING' | 'ERROR'
   sendErrorResult: unknown
   txStatus: string
@@ -91,8 +100,12 @@ interface RpcState {
 const rpc: RpcState = {
   urls: [],
   getAccountCalls: [],
+  simulatedCalls: [],
+  allowlistedVaults: new Set(),
   preparedTx: null,
+  preparedTxs: [],
   sentTx: null,
+  prepareError: undefined,
   sendStatus: 'PENDING',
   sendErrorResult: undefined,
   txStatus: 'SUCCESS',
@@ -101,8 +114,12 @@ const rpc: RpcState = {
 function resetRpc(): void {
   rpc.urls = []
   rpc.getAccountCalls = []
+  rpc.simulatedCalls = []
+  rpc.allowlistedVaults = new Set()
   rpc.preparedTx = null
+  rpc.preparedTxs = []
   rpc.sentTx = null
+  rpc.prepareError = undefined
   rpc.sendStatus = 'PENDING'
   rpc.sendErrorResult = undefined
   rpc.txStatus = 'SUCCESS'
@@ -113,8 +130,36 @@ class MockSorobanServer {
     rpc.getAccountCalls.push(publicKey)
     return new Account(publicKey, '0')
   }
+  async simulateTransaction(tx: Transaction): Promise<unknown> {
+    const parsed = TransactionBuilder.fromXDR(tx.toXDR(), Networks.TESTNET)
+    const op = parsed.operations[0] as unknown as {
+      func?: {
+        invokeContract(): {
+          contractAddress(): xdr.ScAddress
+          functionName(): string | Buffer
+        }
+      }
+    }
+    const invoke = op.func?.invokeContract()
+    assert.ok(invoke, 'simulated operation should be a contract call')
+    const rawName = invoke.functionName()
+    const contractId = Address.fromScAddress(invoke.contractAddress()).toString()
+    rpc.simulatedCalls.push({
+      contractId,
+      fn: typeof rawName === 'string' ? rawName : Buffer.from(rawName).toString(),
+    })
+    return {
+      result: {
+        retval: rpc.allowlistedVaults.has(contractId)
+          ? nativeToScVal(1_000_000n, { type: 'i128' })
+          : xdr.ScVal.scvVoid(),
+      },
+    }
+  }
   async prepareTransaction(tx: Transaction): Promise<Transaction> {
+    if (rpc.prepareError) throw new Error(rpc.prepareError)
     rpc.preparedTx = tx
+    rpc.preparedTxs.push(tx)
     return tx
   }
   async sendTransaction(tx: Transaction): Promise<{ status: string; hash: string; errorResult?: unknown }> {
@@ -208,11 +253,11 @@ function makeApp(
   return app
 }
 
-function deleteClose(): Request {
+function deleteClose(amount = '5000'): Request {
   return new Request('http://localhost/price', {
     method: 'DELETE',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ amount: '5000', signature: 'ff'.repeat(32) }),
+    body: JSON.stringify({ amount, signature: 'ff'.repeat(32) }),
   })
 }
 
@@ -221,7 +266,7 @@ function deleteClose(): Request {
  * fields, then return the contract function name and args of the only
  * operation. Built (non-parsed) operations leave `func` unpopulated.
  */
-function hostCall(tx: Transaction): { fn: string; args: unknown[] } {
+function hostCall(tx: Transaction): { contractId: string; fn: string; args: unknown[] } {
   const parsed = TransactionBuilder.fromXDR(tx.toXDR(), Networks.TESTNET)
   assert.equal(parsed.operations.length, 1, 'exactly one operation expected')
 
@@ -234,14 +279,25 @@ function hostCall(tx: Transaction): { fn: string; args: unknown[] } {
   const func = op.func
   assert.ok(func, 'operation should carry a host function')
   const invoke = func.invokeContract() as unknown as {
+    contractAddress(): xdr.ScAddress
     functionName(): string | Buffer
     args(): Array<Parameters<typeof scValToNative>[0]>
   }
   const rawName = invoke.functionName()
   return {
+    contractId: Address.fromScAddress(invoke.contractAddress()).toString(),
     fn: typeof rawName === 'string' ? rawName : Buffer.from(rawName).toString(),
     args: invoke.args().map(a => scValToNative(a)),
   }
+}
+
+function signedVault(vault: string, signer: Keypair = payerKeypair) {
+  const binding = signSettlementVaultBinding(signer, {
+    network: 'testnet',
+    channelId: CHANNEL_CONTRACT,
+    vault,
+  })
+  return { settlementVault: binding.vault, settlementVaultSignature: binding.signature }
 }
 
 describe('routedockHono — vault session settlement on clean close', () => {
@@ -383,5 +439,149 @@ describe('routedockHono — vault session settlement on clean close', () => {
       await new Promise((resolve) => setTimeout(resolve, 10))
     }
     assert.ok(rpc.sentTx, 'background settlement should still have sent the transaction')
+  })
+
+  it('#given two sessions naming different vaults #when both close through one handler #then each records on its own vault', async () => {
+    resetRpc()
+    rpc.allowlistedVaults = new Set([VAULT, OTHER_VAULT])
+    const waits: Promise<unknown>[] = []
+    const app = makeApp({ waitUntil: (p) => { waits.push(p) } })
+    const secondPayer = Keypair.random()
+
+    await capturedCommit!({
+      payload: {
+        amount: '3000',
+        signature: 'aa'.repeat(32),
+        ...signedVault(VAULT, payerKeypair),
+      },
+      source: payerKeypair.publicKey(),
+    })
+    const first = await app.request(deleteClose())
+    assert.equal(first.status, 200)
+    assert.equal(waits.length, 1)
+    await waits[0]
+
+    await capturedCommit!({
+      payload: {
+        amount: '6000',
+        signature: 'bb'.repeat(32),
+        ...signedVault(OTHER_VAULT, secondPayer),
+      },
+      source: secondPayer.publicKey(),
+    })
+    const second = await app.request(deleteClose('6000'))
+    assert.equal(second.status, 200)
+    assert.equal(waits.length, 2)
+    await waits[1]
+
+    assert.deepEqual(
+      rpc.simulatedCalls,
+      [
+        { contractId: VAULT, fn: 'allowlist_sub_cap' },
+        { contractId: OTHER_VAULT, fn: 'allowlist_sub_cap' },
+      ],
+      'each session vault must be allowlist-simulated before recording',
+    )
+    assert.equal(rpc.preparedTxs.length, 2, 'one record transaction per session')
+    const firstCall = hostCall(rpc.preparedTxs[0]!)
+    const secondCall = hostCall(rpc.preparedTxs[1]!)
+    assert.equal(firstCall.contractId, VAULT, 'first session records on its own vault')
+    assert.equal(firstCall.fn, 'record_session_settlement')
+    assert.equal(firstCall.args[1], payerKeypair.publicKey())
+    assert.equal(secondCall.contractId, OTHER_VAULT, 'second session records on its own vault')
+    assert.equal(secondCall.fn, 'record_session_settlement')
+    assert.equal(secondCall.args[1], secondPayer.publicKey())
+  })
+
+  it('#given a session vault signed by someone other than the payer #when the session closes #then no record transaction is built', async () => {
+    resetRpc()
+    rpc.allowlistedVaults = new Set([VAULT])
+    const waits: Promise<unknown>[] = []
+    const app = makeApp({
+      vaultSettlement: { contract: OTHER_VAULT },
+      waitUntil: (p) => { waits.push(p) },
+    })
+
+    await capturedCommit!({
+      payload: {
+        amount: '5000',
+        signature: 'ff'.repeat(32),
+        ...signedVault(VAULT, Keypair.random()),
+      },
+      source: payerKeypair.publicKey(),
+    })
+
+    const res = await app.request(deleteClose())
+    assert.equal(res.status, 200)
+    assert.equal(waits.length, 1)
+    await waits[0]
+
+    assert.equal(rpc.urls.length, 0, 'an unverified vault must not reach the RPC')
+    assert.equal(rpc.preparedTxs.length, 0)
+    assert.equal(rpc.sentTx, null)
+  })
+
+  it('#given a session vault that does not allowlist the payee #when the session closes #then no record transaction is built', async () => {
+    resetRpc()
+    rpc.allowlistedVaults = new Set<string>()
+    const waits: Promise<unknown>[] = []
+    const app = makeApp({ waitUntil: (p) => { waits.push(p) } })
+
+    await capturedCommit!({
+      payload: {
+        amount: '5000',
+        signature: 'ff'.repeat(32),
+        ...signedVault(VAULT),
+      },
+      source: payerKeypair.publicKey(),
+    })
+
+    const res = await app.request(deleteClose())
+    assert.equal(res.status, 200)
+    assert.equal(waits.length, 1)
+    await waits[0]
+
+    assert.deepEqual(rpc.simulatedCalls, [{ contractId: VAULT, fn: 'allowlist_sub_cap' }])
+    assert.equal(rpc.preparedTxs.length, 0, 'not-allowlisted payee must not build a record tx')
+    assert.equal(rpc.sentTx, null)
+  })
+
+  it('#given the vault reports SettlementAlreadyRecorded (17) #when the session closes #then it is treated as success', async () => {
+    resetRpc()
+    rpc.allowlistedVaults = new Set([VAULT])
+    rpc.prepareError = 'HostError: Error(Contract, #17)'
+    const waits: Promise<unknown>[] = []
+    const logs: LogLine[] = []
+    const callbacks: string[] = []
+    const app = makeApp({
+      waitUntil: (p) => { waits.push(p) },
+      logs,
+      onCallbackError: (_err, cbName) => { callbacks.push(cbName) },
+    })
+
+    await capturedCommit!({
+      payload: {
+        amount: '5000',
+        signature: 'ff'.repeat(32),
+        ...signedVault(VAULT),
+      },
+      source: payerKeypair.publicKey(),
+    })
+
+    const res = await app.request(deleteClose())
+    assert.equal(res.status, 200)
+    assert.equal(waits.length, 1)
+    await waits[0]
+
+    assert.deepEqual(callbacks, [], 'already recorded must not reach onCallbackError')
+    assert.equal(
+      logs.filter((line) => line.level === 'error').length,
+      0,
+      'already recorded must not log an error',
+    )
+    assert.ok(
+      logs.some((line) => line.message.includes('session_settled already recorded')),
+      `expected an already-recorded debug log, got ${JSON.stringify(logs)}`,
+    )
   })
 })
