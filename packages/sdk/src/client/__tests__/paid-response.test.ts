@@ -6,7 +6,12 @@ import { encodePaymentRequiredHeader, encodePaymentResponseHeader } from '@x402/
 import type { PaymentPayload, PaymentRequirements } from '@x402/core/types'
 import { Receipt } from 'mppx'
 import { X402Client } from '../x402Client.js'
-import { RouteDockPaidResponseError, RouteDockPolicyRejectError } from '../../errors.js'
+import {
+  RouteDockFacilitatorError,
+  RouteDockPaidResponseError,
+  RouteDockPaymentRejectedError,
+  RouteDockPolicyRejectError,
+} from '../../errors.js'
 import { signManifest } from '../../manifest/sign.js'
 import { InMemorySpendStore } from '../../store/SpendStore.js'
 import type { RouteDockManifest } from '../../types.js'
@@ -273,6 +278,104 @@ for (const mode of ['x402', 'mpp-charge'] as const) {
 
     signingFailure = undefined
     await client.pay(RESOURCE_URL)
+    assert.equal((await store.read())?.totalMicros, '10000')
+  })
+
+  for (const status of [400, 404, 500] as const) {
+    test(mode + ' treats a settled ' + status + ' response as paid and keeps the spend', async (t) => {
+      configure(t, mode, () => new Response(JSON.stringify({ error: 'route failed' }), {
+        status,
+        headers: { 'Content-Type': 'application/json', ...settlementHeaders(mode) },
+      }))
+      const { client, store } = spendingClient()
+
+      await assert.rejects(client.pay(RESOURCE_URL), (error: unknown) => {
+        assert.ok(error instanceof RouteDockPaidResponseError, String(error))
+        assert.equal(error.paid, true)
+        assert.equal(error.retryable, false)
+        assert.equal(error.txHash, TX_HASH)
+        assert.equal(error.status, status)
+        assert.equal(error.amount, '0.001')
+        assert.equal(error.mode, mode)
+        assert.equal(error.reason, 'route failed')
+        return true
+      })
+
+      assert.equal(paidRequests, 1, 'a confirmed settlement is not retried')
+      assert.equal((await store.read())?.totalMicros, '10000')
+      await assert.rejects(client.pay(RESOURCE_URL), (error: unknown) =>
+        error instanceof RouteDockPolicyRejectError && error.reason === 'local_daily_cap_exceeded',
+      )
+      assert.equal(paidRequests, 1)
+    })
+  }
+
+  for (const status of [404, 500] as const) {
+    test(mode + ' keeps rollback and the usual error for a ' + status + ' without settlement proof', async (t) => {
+      configure(t, mode, () => new Response(JSON.stringify({ error: 'route failed' }), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      const { client, store } = spendingClient()
+
+      await assert.rejects(client.pay(RESOURCE_URL), (error: unknown) => {
+        if (status === 500) {
+          assert.ok(error instanceof RouteDockFacilitatorError, String(error))
+          assert.equal(error.retryable, true)
+        } else {
+          assert.ok(error instanceof RouteDockPaymentRejectedError, String(error))
+          assert.equal(error.status, 404)
+          assert.equal(error.retryable, false)
+        }
+        return true
+      })
+
+      assert.equal(paidRequests, status === 500 ? 2 : 1)
+      assert.equal((await store.read())?.totalMicros, '0')
+    })
+  }
+
+  test(mode + ' does not treat an unsuccessful settlement proof as paid', async (t) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (mode === 'x402') {
+      headers['X-Payment-Response'] = encodePaymentResponseHeader({
+        success: false,
+        transaction: '',
+        network: 'stellar:testnet',
+        errorReason: 'settle rejected',
+      })
+    }
+    configure(t, mode, () => new Response(JSON.stringify({ error: 'route failed' }), {
+      status: 400,
+      headers,
+    }))
+    const { client, store } = spendingClient()
+
+    await assert.rejects(client.pay(RESOURCE_URL), (error: unknown) => {
+      assert.ok(error instanceof RouteDockPaymentRejectedError, String(error))
+      assert.equal(error.status, 400)
+      return true
+    })
+    assert.equal((await store.read())?.totalMicros, '0')
+  })
+
+  test(mode + ' treats the provider\'s 402 Payment already used reply as paid', async (t) => {
+    configure(t, mode, () => new Response(JSON.stringify({ error: 'Payment already used' }), {
+      status: 402,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    const { client, store } = spendingClient()
+
+    await assert.rejects(client.pay(RESOURCE_URL), (error: unknown) => {
+      assert.ok(error instanceof RouteDockPaidResponseError, String(error))
+      assert.equal(error.paid, true)
+      assert.equal(error.retryable, false)
+      assert.equal(error.status, 402)
+      assert.equal(error.amount, '0.001')
+      assert.equal(error.mode, mode)
+      return true
+    })
+    assert.equal(paidRequests, 1)
     assert.equal((await store.read())?.totalMicros, '10000')
   })
 }
