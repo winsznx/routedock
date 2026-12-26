@@ -565,14 +565,13 @@ export class RouteDockClient {
       throw err
     }
 
-    // A real payment keeps its reservation. `X402Client` returns
-    // `{ txHash: null, amount: '0' }` only from its non-402 branch, where
-    // nothing was signed or paid (a plain 200, e.g. a path outside the
-    // paywall), so that reservation must be released rather than charged
-    // against the daily and endpoint caps. Paid results carry the manifest
-    // price even when the facilitator omits the settlement header, so they
-    // still commit. See #325 (regression of #139).
-    if (result.txHash === null && result.amount === '0') {
+    // A real payment keeps its reservation. Both sub-clients set `paid: false`
+    // when a 2xx answered without a payment challenge (a free path, even if it
+    // carries a payment-receipt header), so that reservation must be released
+    // rather than charged against the daily and endpoint caps. Paid results
+    // carry `paid: true` even when the facilitator omits the settlement header,
+    // so they still commit. See #325 (regression of #139) and #817.
+    if (result.paid === false) {
       await this._rollbackSpend(reserveId)
     } else {
       await this._commitSpend(reserveId)
