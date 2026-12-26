@@ -123,14 +123,14 @@ export async function reconcileAbandonedSessions(
 
     // Attempt to recover each session
     for (const session of closingSessions) {
+      const channelId = session.channel_contract || session.channel_id
+      let closeAmount: bigint | undefined
       try {
         const {
           channel_id: sessionId,
-          channel_contract: channelContract,
           cumulative_amount,
           last_signature,
         } = session
-        const channelId = channelContract || sessionId
 
         // Validate required fields
         if (!channelId || !cumulative_amount || !last_signature) {
@@ -182,7 +182,10 @@ export async function reconcileAbandonedSessions(
         // on-chain read confirms whether this payee was paid or the funder
         // reclaimed the deposit; a row is never marked `closed` on the wording
         // of the close error alone.
-        if (isChannelAlreadyClosed(err) || isChannelAlreadyClosed(reason)) {
+        if (
+          closeAmount !== undefined &&
+          (isChannelAlreadyClosed(err) || isChannelAlreadyClosed(reason))
+        ) {
           const readClosed = opts.readClosedChannel ?? readClosedChannel
           let observation: ClosedChannelObservation | undefined
           let observationError: string | undefined
