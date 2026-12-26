@@ -138,7 +138,8 @@ export async function reconcileAbandonedSessions(
           continue
         }
 
-        const closeAmount = decimalToStroops(cumulative_amount)
+        const resolvedCloseAmount = decimalToStroops(cumulative_amount)
+        closeAmount = resolvedCloseAmount
         const closeSig = hexToBytes(last_signature)
 
         // Broadcast channel close transaction
@@ -148,14 +149,14 @@ export async function reconcileAbandonedSessions(
 
         const closeTxHash = await closeFn({
           channel: channelId,
-          amount: closeAmount,
+          amount: resolvedCloseAmount,
           signature: closeSig,
           feePayer: channelAuthorizer(payeeKeypair),
           network: networkId as 'stellar:testnet' | 'stellar:pubnet',
         })
 
         // Mark session as recovered
-        const totalPaid = (Number(closeAmount) / 1e7).toFixed(7)
+        const totalPaid = (Number(resolvedCloseAmount) / 1e7).toFixed(7)
         const { error: updateError } = await opts.supabase
           .from('sessions')
           .update({
