@@ -71,6 +71,36 @@ BEGIN
 END
 $$;
 SQL
+
+  run_sql "Verifying public_dashboard_stats counts confirmed settlements only" <<'SQL'
+DO $$
+DECLARE
+  baseline numeric;
+  updated numeric;
+BEGIN
+  SELECT total_settled::numeric INTO baseline FROM public_dashboard_stats;
+
+  INSERT INTO sessions (
+    channel_id, payee, payer, cumulative_amount, status, channel_contract,
+    network, settlement_tx_hash
+  )
+  VALUES
+    ('CMIGRATION_UNCONFIRMED', 'GPAYEE', 'GAGENT', 4.5, 'closed', 'CMIGRATION_UNCONFIRMED', 'testnet', NULL),
+    ('CMIGRATION_CONFIRMED', 'GPAYEE', 'GAGENT', 2.5, 'closed', 'CMIGRATION_CONFIRMED', 'testnet', 'tx-confirmed'),
+    ('CMIGRATION_REFUNDED', 'GPAYEE', 'GAGENT', 9.0, 'refunded', 'CMIGRATION_REFUNDED', 'testnet', NULL);
+
+  SELECT total_settled::numeric INTO updated FROM public_dashboard_stats;
+
+  DELETE FROM sessions
+  WHERE channel_id IN ('CMIGRATION_UNCONFIRMED', 'CMIGRATION_CONFIRMED', 'CMIGRATION_REFUNDED');
+
+  IF updated IS DISTINCT FROM baseline + 2.5 THEN
+    RAISE EXCEPTION 'public_dashboard_stats.total_settled expected %, got %',
+      baseline + 2.5, updated;
+  END IF;
+END
+$$;
+SQL
 }
 
 apply_all() {
