@@ -128,8 +128,10 @@ export class ChannelSession extends DurableObject<Env> {
         commitmentPublicKey,
         sessionStore,
         manifest,
-        // Optional: record session_settled on the agent vault after each
-        // clean close so the vault's audit trail shows the session.
+        // Optional single-tenant override: record session_settled on this
+        // agent vault after a clean close when the session names no vault.
+        // Clients normally pick their vault with the payer-signed
+        // `settlementVault` option instead.
         ...(env.AGENT_VAULT_CONTRACT_ID
           ? { vaultSettlement: { contract: env.AGENT_VAULT_CONTRACT_ID } }
           : {}),

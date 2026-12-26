@@ -38,6 +38,19 @@ for await (const update of session.stream()) {
 await session.close() // triggers on-chain settlement
 ```
 
+To record the session's `session_settled` event on a specific agent vault, pass
+`settlementVault`. The client signs a binding of the network, channel and vault
+with the wallet payer keypair and sends it with the session-open credential; the
+provider verifies the signature and simulates its payee allowlist on that vault
+before recording. Without it, the provider only records when its operator set a
+single-tenant `vaultSettlement` override.
+
+```ts
+const session = await client.openSession('https://provider.example.com/stream/orderbook', {
+  settlementVault: 'C...', // optional agent vault contract id
+})
+```
+
 ### POST endpoints and custom headers
 
 `pay()` sends a `GET` with no body by default. For endpoints that take input,
@@ -314,6 +327,31 @@ app.get('/stream', (_req, res) => res.json({ price: '42' }))
 | `onSessionOpen(channelId)` | First verified voucher in a new session | No |
 | `onVoucher(index, cumulativeAmount)` | Each verified ed25519 commitment | No |
 | `onSettled(txHash, amount, mode)` | Channel close transaction confirmed | Yes |
+
+### Vault settlement (`vaultSettlement`)
+
+After a clean `mpp-session` close, the provider can record `session_settled` on
+an agent vault. Pass `vaultSettlement` to `routedock`, `routedockFastify` or
+`routedockHono` to set a **single-tenant override**:
+
+```ts
+routedockHono({
+  // ...
+  vaultSettlement: {
+    contract: env.AGENT_VAULT_CONTRACT_ID, // C... vault contract id
+    rpcUrl: 'https://soroban-testnet.stellar.org', // optional override
+  },
+})
+```
+
+When a session carries a payer-signed `settlementVault`, that per-session vault
+wins and the provider verifies the binding and simulates `allowlist_sub_cap`
+for its payee before recording. The override applies only to sessions that name
+no vault, and the deprecated `AGENT_VAULT_CONTRACT` / `AGENT_VAULT_CONTRACT_ID`
+env vars are used only when `vaultSettlement` is unset. A missing vault, an
+invalid payer signature or a failed allowlist check skips the record with a
+debug log instead of sending a transaction, and error code 17
+(`SettlementAlreadyRecorded`) is treated as idempotent success.
 
 ## Running a provider in production
 

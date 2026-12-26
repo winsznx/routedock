@@ -394,6 +394,19 @@ export interface SessionOptions {
    * store to resume such a channel, or close it first.
    */
   store?: Store.Store
+  /**
+   * Optional agent vault contract id (C...) that should receive this session's
+   * `session_settled` record. Sessions are funded from the wallet even when
+   * the client also has a vault, so this is a separate per-session choice.
+   *
+   * The client signs a binding of the network, channel and vault with the
+   * wallet keypair and sends it on the session-open credential. The provider
+   * verifies that signature against the session payer and checks its own
+   * payee is allowlisted on the vault before recording. Without this option
+   * the provider only records when its operator configured a single-tenant
+   * `vaultSettlement` override.
+   */
+  settlementVault?: string
 }
 
 /**

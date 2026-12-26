@@ -6,7 +6,7 @@
  * signs ed25519 commitments per the one-way-channel protocol — the
  * @stellar/mpp library handles the 402 challenge-response cycle.
  */
-import { Keypair, Networks } from '@stellar/stellar-sdk'
+import { Keypair, Networks, StrKey } from '@stellar/stellar-sdk'
 import type { rpc } from '@stellar/stellar-sdk'
 import { STELLAR_PUBNET, STELLAR_TESTNET } from '@stellar/mpp'
 import { stellar } from '@stellar/mpp/channel/client'
@@ -37,6 +37,10 @@ import { withRetry, type RetryPolicy } from '../internal/retry.js'
 import { consoleLogger, type RouteDockLogger } from '../internal/logger.js'
 import { usdcToStroops } from '../internal/usdc.js'
 import { bytesToHex, bytesToUtf8 } from '../internal/encoding.js'
+import {
+  attachSettlementVaultToCredential,
+  signSettlementVaultBinding,
+} from '../internal/settlementVault.js'
 import {
   prepareRequest,
   toRequestInit,
@@ -243,6 +247,20 @@ export class MppSessionClient {
     const agentPublicKey = this.keypair.publicKey()
     const agentKeypair = this.keypair
 
+    const settlementVault = options?.settlementVault
+    if (settlementVault !== undefined && !StrKey.isValidContract(settlementVault)) {
+      throw new RouteDockChannelStateError(
+        `settlementVault must be a valid Soroban contract id (C...): ${settlementVault}`,
+      )
+    }
+    const settlementVaultBinding = settlementVault
+      ? signSettlementVaultBinding(agentKeypair, {
+          network: this.network,
+          channelId: channelFactory,
+          vault: settlementVault,
+        })
+      : null
+
     // ── Per-voucher challenge guard ─────────────────────────────────────────
     // The provider authors the 402 challenge and the channel client signs the
     // cumulative amount it contains, so an unchecked challenge lets a provider
@@ -413,7 +431,14 @@ export class MppSessionClient {
         if (closed) {
           throw new RouteDockChannelStateError('session closed')
         }
-        return await create(next.toString())
+        const credential = await create(next.toString())
+        return settlementVaultBinding
+          ? attachSettlementVaultToCredential(
+              credential,
+              settlementVaultBinding,
+              agentPublicKey,
+            )
+          : credential
       } catch (err) {
         releaseReservation(next)
         throw err

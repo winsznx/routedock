@@ -4,14 +4,21 @@ import {
   Contract,
   Keypair,
   Networks,
+  StrKey,
   Transaction,
   TransactionBuilder,
   nativeToScVal,
+  rpc,
+  scValToNative,
 } from '@stellar/stellar-sdk'
 import type { Server as SorobanServer } from '@stellar/stellar-sdk/rpc'
 import { createSorobanRpcServer } from './vaultRpc.js'
 import type { RouteDockLogger } from '../../internal/logger.js'
 import type { VaultSettlementConfig } from '../../internal/vaultConfig.js'
+import {
+  verifySettlementVaultBinding,
+  type SettlementVaultBindingParams,
+} from '../../internal/settlementVault.js'
 
 export type { VaultSettlementConfig } from '../../internal/vaultConfig.js'
 
@@ -88,7 +95,11 @@ const CONFIRM_POLL_MS = 1_000
 
 /** Everything `recordSessionSettlement` needs about a closed session. */
 export interface RecordSessionSettlementRequest {
-  config: VaultSettlementConfig
+  /**
+   * Explicit single-tenant vault override configured by the provider. Used
+   * only when the session itself names no vault.
+   */
+  config?: VaultSettlementConfig | undefined
   network: 'testnet' | 'mainnet'
   /** Payee secret — the vault authorizes the record with the payee's own signature, which is also the tx source. */
   payeeSecretKey: string
@@ -96,6 +107,10 @@ export interface RecordSessionSettlementRequest {
   channelId: string
   /** Agent that paid, or null when its address could not be extracted. */
   payer: string | null
+  /** Vault named on the session-open credential, authorized by the payer signature. */
+  settlementVault?: string | null | undefined
+  /** Hex ed25519 signature by the session payer over the settlement-vault binding. */
+  settlementVaultSignature?: string | null | undefined
   /** Close amount in stroops. */
   amount: bigint
   /** Number of verified vouchers the session received. */
@@ -104,6 +119,8 @@ export interface RecordSessionSettlementRequest {
 
 export type VaultSettlementResult =
   | { ok: true; txHash: string }
+  | { ok: true; alreadyRecorded: true }
+  | { ok: true; skipped: true; reason: string }
   | { ok: false; reason: string; txHash?: string }
 
 interface VaultSettlementReporting {
@@ -128,6 +145,56 @@ function describeSendError(sent: { status: string; errorResult?: unknown }): str
     // errorResult shape is RPC-version dependent — fall through to the status.
   }
   return `sendTransaction returned status ${sent.status}`
+}
+
+/**
+ * Error(Contract, #17) is the vault's `SettlementAlreadyRecorded`. A retried
+ * record for the same channel is already done, so it must not be reported as
+ * a failure.
+ */
+function isSettlementAlreadyRecorded(error: unknown): boolean {
+  let text: string
+  if (error instanceof Error) {
+    text = `${error.name}: ${error.message}`
+  } else if (typeof error === 'string') {
+    text = error
+  } else {
+    try {
+      text = JSON.stringify(error) ?? String(error)
+    } catch {
+      text = String(error)
+    }
+  }
+  return /Error\(Contract,\s*#17\)|SettlementAlreadyRecorded/i.test(text)
+}
+
+/**
+ * Check whether the provider's payee is on a vault's allowlist with a
+ * `allowlist_sub_cap(payee)` simulation. Read-only: no fee, no transaction.
+ */
+export async function isPayeeAllowlisted(
+  server: SorobanServer,
+  source: Account,
+  networkPassphrase: string,
+  vaultContractId: string,
+  payee: string,
+): Promise<boolean> {
+  const vault = new Contract(vaultContractId)
+  const tx = new TransactionBuilder(source, {
+    fee: BASE_FEE,
+    networkPassphrase,
+  })
+    .addOperation(vault.call('allowlist_sub_cap', nativeToScVal(payee, { type: 'address' })))
+    .setTimeout(30)
+    .build()
+  const simulation = await server.simulateTransaction(tx)
+  if (rpc.Api.isSimulationError(simulation)) return false
+  const retval = (simulation as { result?: { retval?: Parameters<typeof scValToNative>[0] } })
+    .result?.retval
+  if (!retval) return false
+  // `None` is ScVal::Void, which scValToNative maps to null/undefined; `Some(i128)` maps to a bigint.
+  const native = scValToNative(retval)
+  return native !== null && native !== undefined
 }
 
 type ConfirmationStatus = 'success' | 'failed' | 'timeout'
@@ -163,6 +230,19 @@ export async function recordSessionSettlement(
   request: RecordSessionSettlementRequest,
   { logger, onCallbackError }: VaultSettlementReporting,
 ): Promise<VaultSettlementResult> {
+  const channelId = request.channelId
+  const skip = (reason: string, fields: Record<string, unknown> = {}): VaultSettlementResult => {
+    logger('debug', '[vault] skipped session_settled record', {
+      channelId,
+      reason,
+      ...fields,
+    })
+    return { ok: true, skipped: true, reason }
+  }
+  const reportAlreadyRecorded = (): VaultSettlementResult => {
+    logger('debug', '[vault] session_settled already recorded', { channelId })
+    return { ok: true, alreadyRecorded: true }
+  }
   const reportFailure = (fields: {
     reason: string
     txHash?: string
@@ -185,25 +265,86 @@ export async function recordSessionSettlement(
 
   try {
     const payeeKeypair = Keypair.fromSecret(request.payeeSecretKey)
-    const addresses = resolveVaultSettlementAddresses(request.payer, payeeKeypair.publicKey())
+    const payee = payeeKeypair.publicKey()
+
+    // Resolve the target vault per session: the vault named on the verified
+    // session-open credential, authorized by a payer signature, wins; the
+    // configured contract is only an explicit single-tenant override.
+    const sessionVault =
+      typeof request.settlementVault === 'string' && request.settlementVault.length > 0
+        ? request.settlementVault
+        : null
+    let target: VaultSettlementConfig
+    let targetSource: 'session' | 'override'
+    if (sessionVault) {
+      if (!StrKey.isValidContract(sessionVault)) {
+        return skip('session settlement vault is not a contract id', { vault: sessionVault })
+      }
+      const binding: SettlementVaultBindingParams = {
+        network: request.network,
+        channelId,
+        vault: sessionVault,
+      }
+      if (!verifySettlementVaultBinding(request.payer, binding, request.settlementVaultSignature)) {
+        return skip('session settlement vault is not signed by the session payer', {
+          vault: sessionVault,
+        })
+      }
+      target = {
+        contract: sessionVault,
+        ...(request.config?.rpcUrl ? { rpcUrl: request.config.rpcUrl } : {}),
+      }
+      targetSource = 'session'
+    } else if (request.config) {
+      target = request.config
+      targetSource = 'override'
+    } else {
+      return skip('session named no settlement vault')
+    }
+
+    const addresses = resolveVaultSettlementAddresses(request.payer, payee)
     if (!addresses) {
       // Publishing no audit event is safer than misattributing the provider
       // as both sides of the settlement.
       logger('warn', '[vault] skipped session_settled record: payer address unavailable', {
-        channelId: request.channelId,
+        channelId,
       })
       return { ok: false, reason: 'payer address unavailable' }
     }
 
     const networkPassphrase = request.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET
-    const rpcUrl = request.config.rpcUrl ?? DEFAULT_RPC_URLS[request.network]
+    const rpcUrl = target.rpcUrl ?? DEFAULT_RPC_URLS[request.network]
     const server: SorobanServer = await createSorobanRpcServer(rpcUrl)
 
-    const sourceAccount = await server.getAccount(payeeKeypair.publicKey())
+    const sourceAccount = await server.getAccount(payee)
+
+    if (targetSource === 'session') {
+      let allowed: boolean
+      try {
+        allowed = await isPayeeAllowlisted(
+          server,
+          sourceAccount,
+          networkPassphrase,
+          target.contract,
+          addresses.payee,
+        )
+      } catch (checkError) {
+        return skip('vault allowlist check failed', {
+          vault: target.contract,
+          error: checkError instanceof Error ? checkError.message : String(checkError),
+        })
+      }
+      if (!allowed) {
+        return skip('provider payee is not allowlisted on the session vault', {
+          vault: target.contract,
+        })
+      }
+    }
+
     const tx = buildSessionSettlementTransaction(
       sourceAccount,
-      request.config.contract,
-      request.channelId,
+      target.contract,
+      channelId,
       addresses,
       request.amount,
       request.voucherCount,
@@ -214,9 +355,11 @@ export async function recordSessionSettlement(
 
     const sent = await server.sendTransaction(preparedTx)
     if (sent.status === 'ERROR') {
+      const reason = describeSendError(sent)
+      if (isSettlementAlreadyRecorded(reason)) return reportAlreadyRecorded()
       return reportFailure({
         txHash: sent.hash || preparedTx.hash().toString('hex'),
-        reason: describeSendError(sent),
+        reason,
       })
     }
     const txHash = sent.hash || preparedTx.hash().toString('hex')
@@ -224,7 +367,7 @@ export async function recordSessionSettlement(
     const confirmation = await waitForConfirmation(server, txHash)
     if (confirmation === 'success') {
       logger('debug', '[vault] recorded session_settled', {
-        channelId: request.channelId,
+        channelId,
         txHash,
       })
       return { ok: true, txHash }
@@ -237,6 +380,7 @@ export async function recordSessionSettlement(
           : `confirmation timed out after ${CONFIRM_TIMEOUT_MS}ms`,
     })
   } catch (err) {
+    if (isSettlementAlreadyRecorded(err)) return reportAlreadyRecorded()
     const reason = err instanceof Error ? err.message : String(err)
     return reportFailure({ reason, error: err })
   }

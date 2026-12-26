@@ -36,7 +36,14 @@ export function withTypedChannelErrors(method: Method.AnyServer): Method.AnyServ
 
 /** The shape `commit` needs from a channel credential — amount, signature, payer. */
 export interface ChannelVerifyCredential {
-  payload?: { amount?: unknown; signature?: unknown }
+  payload?: {
+    amount?: unknown
+    signature?: unknown
+    /** Optional agent vault named on the session-open credential. */
+    settlementVault?: unknown
+    /** Payer ed25519 signature binding that vault to the session. */
+    settlementVaultSignature?: unknown
+  }
   source?: string
 }
 
