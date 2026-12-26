@@ -18,6 +18,7 @@ export type RouteDockErrorCode =
   | 'REFUND_WINDOW'
   | 'CLIENT_VERSION_TOO_OLD'
   | 'TRUSTLINE'
+  | 'INSUFFICIENT_BALANCE'
 
 export interface RouteDockErrorOptions {
   cause?: unknown
@@ -113,6 +114,39 @@ export class RouteDockTrustlineError extends RouteDockError {
     this.asset = asset
     this.issuer = issuer
     this.remediation = remediation
+  }
+}
+
+/**
+ * The paying account cannot cover the payment amount for the selected asset.
+ * In vault custody modes the payer is the vault contract; the client checks
+ * its asset SAC `balance(payer)` by simulation before signing.
+ */
+export class RouteDockInsufficientBalanceError extends RouteDockError {
+  readonly payer: string
+  readonly asset: string
+  readonly available: bigint
+  readonly required: bigint
+
+  constructor(
+    payer: string,
+    asset: string,
+    available: bigint,
+    required: bigint,
+    options: RouteDockErrorOptions = {},
+  ) {
+    super(
+      `Insufficient ${asset} balance for ${payer}: available ${available} base units, ` +
+        `required ${required} base units`,
+      'INSUFFICIENT_BALANCE',
+      false,
+      options,
+    )
+    this.name = 'RouteDockInsufficientBalanceError'
+    this.payer = payer
+    this.asset = asset
+    this.available = available
+    this.required = required
   }
 }
 

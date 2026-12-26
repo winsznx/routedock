@@ -568,6 +568,7 @@ export {
   RouteDockError,
   RouteDockManifestError,
   RouteDockTrustlineError,
+  RouteDockInsufficientBalanceError,
   RouteDockNoSupportedModeError,
   RouteDockClientVersionError,
   RouteDockFacilitatorError,
