@@ -16,6 +16,13 @@ import { hexToBytes } from '../internal/encoding.js'
 import { channelAuthorizer, formatMppError } from './mppCompatibility.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
+import {
+  readClosedChannel,
+  type ClosedChannelObservation,
+  type ClosedChannelReader,
+} from './internal/channelOutcome.js'
+
+export type { ClosedChannelObservation, ClosedChannelReader } from './internal/channelOutcome.js'
 
 type Network = 'testnet' | 'mainnet'
 
@@ -39,6 +46,12 @@ export interface SessionReconcilerOptions {
   onRecovered?: (channelId: string, txHash: string, totalPaid: string) => Promise<void>
   /** Injectable for testing. Defaults to @stellar/mpp/channel/server close() */
   channelClose?: ChannelCloseFn
+  /**
+   * Injectable on-chain read used when `close()` reports the channel is already
+   * closed. Defaults to reading the contract's `withdrawn()` balance and
+   * settlement events through the same Soroban RPC `close()` uses.
+   */
+  readClosedChannel?: ClosedChannelReader
   /** Failed close attempts before a row is moved to the terminal `failed` status. Default 5. */
   maxReconcileAttempts?: number
 }
@@ -48,8 +61,10 @@ export interface ReconciliationStats {
   recoveredCount: number
   skippedCount: number
   failedCount: number
-  /** Rows whose channel was already closed on-chain; marked `closed` without a new close. */
+  /** Rows whose channel was already closed on-chain and whose settlement to this payee was confirmed; marked `closed` without a new close. */
   alreadyClosedCount: number
+  /** Rows whose channel was already closed on-chain and whose deposit was refunded to the funder; marked `refunded`. */
+  refundedCount: number
   /** Rows moved to the terminal `failed` status this run (attempt limit reached). */
   terminalCount: number
   errors: Array<{ channelId: string; reason: string }>
@@ -74,6 +89,7 @@ export async function reconcileAbandonedSessions(
     skippedCount: 0,
     failedCount: 0,
     alreadyClosedCount: 0,
+    refundedCount: 0,
     terminalCount: 0,
     errors: [],
   }
@@ -159,24 +175,63 @@ export async function reconcileAbandonedSessions(
           await opts.onRecovered(channelId, closeTxHash, totalPaid)
         }
       } catch (err) {
-        const reason = formatMppError(err)
+        let reason = formatMppError(err)
 
         // A lost status update (or a DELETE close) leaves the channel closed
-        // on-chain while the row is still `closing`. Self-heal instead of
-        // retrying a close that can never succeed.
+        // on-chain while the row is still `closing`. Self-heal only after the
+        // on-chain read confirms whether this payee was paid or the funder
+        // reclaimed the deposit; a row is never marked `closed` on the wording
+        // of the close error alone.
         if (isChannelAlreadyClosed(err) || isChannelAlreadyClosed(reason)) {
-          const { error: closeError } = await opts.supabase
-            .from('sessions')
-            .update({
-              status: 'closed',
-              last_reconcile_error: `channel already closed on-chain: ${reason}`,
-              updated_at: new Date().toISOString(),
+          const readClosed = opts.readClosedChannel ?? readClosedChannel
+          let observation: ClosedChannelObservation | undefined
+          let observationError: string | undefined
+          try {
+            observation = await readClosed({
+              channelId,
+              network: opts.network,
+              payee: payeeKeypair.publicKey(),
+              expectedAmount: closeAmount,
             })
-            .eq('channel_id', session.channel_id)
+          } catch (readError) {
+            observationError = formatMppError(readError)
+          }
 
-          if (!closeError) {
-            stats.alreadyClosedCount++
-            continue
+          if (
+            observation &&
+            (observation.outcome === 'settled' || observation.outcome === 'refunded')
+          ) {
+            const settled = observation.outcome === 'settled'
+            const withdrawn =
+              observation.withdrawn !== undefined
+                ? ` (${observation.withdrawn} stroops withdrawn${
+                    observation.withdrawn < closeAmount ? ` of ${closeAmount} expected` : ''
+                  })`
+                : ''
+            const { error: closeError } = await opts.supabase
+              .from('sessions')
+              .update({
+                status: settled ? 'closed' : 'refunded',
+                ...(settled && observation.txHash
+                  ? { settlement_tx_hash: observation.txHash }
+                  : {}),
+                last_reconcile_error: settled
+                  ? `channel already closed on-chain: settled to payee${withdrawn}`
+                  : `channel already closed on-chain: refunded to funder${withdrawn}`,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('channel_id', session.channel_id)
+
+            if (!closeError) {
+              if (settled) stats.alreadyClosedCount++
+              else stats.refundedCount++
+              continue
+            }
+            reason = `${reason} (failed to record ${observation.outcome} outcome: ${closeError.message})`
+          } else {
+            reason = observationError
+              ? `${reason} (on-chain outcome unknown: ${observationError})`
+              : `${reason} (on-chain outcome unknown)`
           }
         }
 
@@ -239,7 +294,8 @@ export async function runStartupReconciliation(
       'info',
       `[SessionReconciler] Found ${stats.orphanedCount} orphaned session(s). ` +
       `Recovered: ${stats.recoveredCount}, Skipped: ${stats.skippedCount}, Failed: ${stats.failedCount}, ` +
-      `Already closed: ${stats.alreadyClosedCount}, Moved to failed: ${stats.terminalCount}`,
+      `Already closed: ${stats.alreadyClosedCount}, Refunded: ${stats.refundedCount}, ` +
+      `Moved to failed: ${stats.terminalCount}`,
     )
 
     if (stats.errors.length > 0) {
