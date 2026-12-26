@@ -861,7 +861,7 @@ function StreamingFeed() {
 }
 ```
 
-Pass `SessionOptions` (`mode`, `maxDurationMs`, `store`) as the second argument to pick `mpp-session-ws`, adjust the lifetime guard, or persist channel state. Iterating through the hook's `stream(streamOptions?)` wrapper updates `vouchers` and `cumulative` live as each item arrives (or call `refreshStats()` when iterating `session.stream()` directly). The hook subscribes to `session:timeout`, `session:closed`, and `session:close-failed` so auto-close transitions `status` cleanly without double-closing on manual `close()` or unmount, and automatically fires `session.close()` in the background on unmount while a session is still open (best-effort settlement).
+Pass `SessionOptions` (`mode`, `maxDurationMs`, `store`, `maxRate`) as the second argument to pick `mpp-session-ws`, adjust the lifetime guard, persist channel state, or enforce a per-voucher price ceiling (`maxRate` rejects a manifest rate above it before any channel opens or voucher is signed). Iterating through the hook's `stream(streamOptions?)` wrapper updates `vouchers` and `cumulative` live as each item arrives (or call `refreshStats()` when iterating `session.stream()` directly). The hook subscribes to `session:timeout`, `session:closed`, and `session:close-failed` so auto-close transitions `status` cleanly without double-closing on manual `close()` or unmount, and automatically fires `session.close()` in the background on unmount while a session is still open (best-effort settlement).
 
 ### `useTxLog(filter?)`
 

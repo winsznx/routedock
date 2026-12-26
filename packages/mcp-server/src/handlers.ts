@@ -356,6 +356,22 @@ function parseUsdc(amount: unknown): bigint | null {
   }
 }
 
+/** Format non-negative stroops as a 7-decimal USDC string, matching SessionStats.currentCumulative. */
+function formatUsdcFixed(stroops: bigint): string {
+  const padded = stroops.toString().padStart(8, '0')
+  return `${padded.slice(0, -7)}.${padded.slice(-7)}`
+}
+
+/** Spend between two SessionStats.currentCumulative snapshots, or zero when unavailable. */
+function cumulativeSpent(before: string, after: string): string {
+  const beforeStroops = parseUsdc(before)
+  const afterStroops = parseUsdc(after)
+  if (beforeStroops === null || afterStroops === null || afterStroops <= beforeStroops) {
+    return '0.0000000'
+  }
+  return formatUsdcFixed(afterStroops - beforeStroops)
+}
+
 /**
  * Validate max_amount and bind it to the actual SDK payment.
  *
@@ -451,6 +467,7 @@ export async function handlePayForData(
 
 export interface OpenSessionArgs {
   url: string
+  max_rate: string
   initial_deposit?: string
 }
 
@@ -564,7 +581,7 @@ export async function handleOpenSession(
   deps: HandlerDeps,
   commitmentSecret: string | undefined,
 ): Promise<ToolResult> {
-  const { url, initial_deposit } = args
+  const { url, max_rate, initial_deposit } = args
   const { client, openSessions, fetchManifest } = deps
 
   if (!commitmentSecret) {
@@ -579,6 +596,14 @@ export async function handleOpenSession(
       'open_session is not available in agent-vault custody: vouchers are signed by a wallet key, ' +
         'not by the vault account. Use pay_for_data, which pays from the vault and enforces its ' +
         'on-chain spend policies.',
+    )
+  }
+
+  const maxRateStroops = parseUsdc(max_rate)
+  if (maxRateStroops === null || maxRateStroops === 0n) {
+    return err(
+      `max_rate must be a positive USDC amount as a decimal string with at most 7 decimal places, ` +
+        `e.g. "0.01" (received ${JSON.stringify(max_rate) ?? 'nothing'})`,
     )
   }
 
@@ -661,17 +686,40 @@ export async function handleOpenSession(
     endpointUrl = resolution.url
   }
 
-  const session = await client.openSession(
-    endpointUrl,
-    payeeCheck.expectedPayee ? { expectedPayee: payeeCheck.expectedPayee } : undefined,
-  )
+  const openOptions = {
+    maxRate: max_rate,
+    ...(payeeCheck.expectedPayee && { expectedPayee: payeeCheck.expectedPayee }),
+  }
+
+  let session: SessionHandle
+  try {
+    session = await client.openSession(endpointUrl, openOptions)
+  } catch (error) {
+    if (error instanceof RouteDockPolicyRejectError) {
+      if (error.reason === 'max_rate_exceeded') {
+        return err(
+          `Provider session rate exceeds max_rate ${max_rate} USDC per voucher. ` +
+            `Call quote_provider first to see the provider's advertised session rate.`,
+        )
+      }
+      if (error.reason === 'max_amount_invalid') {
+        return err(
+          `max_rate must be a positive USDC amount as a decimal string with at most 7 decimal places ` +
+            `(received ${JSON.stringify(max_rate) ?? 'nothing'})`,
+        )
+      }
+    }
+    throw error
+  }
   openSessions.set(session.channelId, session)
+  const stats = session.stats()
 
   return ok({
     success: true,
     channel_id: session.channelId,
     open_tx_hash: session.openTxHash,
     endpoint_url: endpointUrl,
+    rate: stats.rate,
     message:
       'Session opened successfully. Use stream_session to pull data and close_session to settle and release the channel collateral.',
   })
@@ -727,6 +775,10 @@ export async function handleStreamSession(
 
   const limit = max_messages ?? 1
   const messages: unknown[] = []
+  // Snapshot the string now: a session's stats() may hand back the same
+  // mutable object it updates while vouchers are issued, so reading it after
+  // the stream would make the before/after cumulative equal and report zero.
+  const beforeCumulative = session.stats().currentCumulative
   const iterator = session.stream()[Symbol.asyncIterator]()
 
   try {
@@ -738,6 +790,7 @@ export async function handleStreamSession(
   } catch (error) {
     // Return the already-paid messages rather than losing them. Do not rethrow:
     // the dispatcher's catch would drop the batch and the spend it represents.
+    const statsAfter = session.stats()
     return {
       content: [
         {
@@ -748,8 +801,11 @@ export async function handleStreamSession(
               error: error instanceof Error ? error.message : String(error),
               channel_id,
               count: messages.length,
+              rate: statsAfter.rate,
+              spent_this_call: cumulativeSpent(beforeCumulative, statsAfter.currentCumulative),
+              total_spent: statsAfter.currentCumulative,
               messages,
-              stats: session.stats(),
+              stats: statsAfter,
             },
             null,
             2,
@@ -763,11 +819,16 @@ export async function handleStreamSession(
     await iterator.return?.()
   }
 
+  const statsAfter = session.stats()
   return ok({
     success: true,
     channel_id,
     count: messages.length,
+    rate: statsAfter.rate,
+    spent_this_call: cumulativeSpent(beforeCumulative, statsAfter.currentCumulative),
+    total_spent: statsAfter.currentCumulative,
     messages,
+    stats: statsAfter,
   })
 }
 

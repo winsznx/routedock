@@ -649,6 +649,7 @@ describe('MppSessionClient — resumed session close() (#818)', () => {
 
     const handle = await openHandle({ store, maxDurationMs: 0 })
     assert.deepEqual(handle.stats(), {
+      rate: '0.0001',
       vouchersIssued: 0,
       currentCumulative: '0.0005000',
       resumedCumulative: '0.0005000',
@@ -683,6 +684,7 @@ describe('MppSessionClient — resumed session close() (#818)', () => {
     await iter.next()
 
     assert.deepEqual(handle.stats(), {
+      rate: '0.0001',
       vouchersIssued: 2,
       currentCumulative: '0.0007000',
       resumedCumulative: '0.0005000',
