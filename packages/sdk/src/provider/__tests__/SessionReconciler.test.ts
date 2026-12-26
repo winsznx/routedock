@@ -24,6 +24,7 @@ type QueryResult = { data: SessionRow[]; error: null }
 type SelectQuery = {
   eq: (field: string, value: unknown) => SelectQuery
   is: (field: string, value: unknown) => SelectQuery
+  lt: (field: string, value: unknown) => SelectQuery
   not: (field: string, operator: string, value: unknown) => SelectQuery
   order: (field: string, options: { ascending: boolean }) => SelectQuery
   limit: (limit: number) => Promise<QueryResult>
@@ -64,6 +65,15 @@ function makeSupabaseMock(rows: SessionRow[]) {
               record('not', field, operator, value)
               if (operator !== 'is') throw new Error(`unsupported operator: ${operator}`)
               filters.push((row) => (row[field] ?? null) !== value)
+              return query
+            },
+            lt: (field, value) => {
+              record('lt', field, value)
+              const cutoff = Date.parse(String(value))
+              filters.push((row) => {
+                const rowTime = Date.parse(String(row[field] ?? ''))
+                return Number.isFinite(rowTime) && rowTime < cutoff
+              })
               return query
             },
             order: (field, options) => {
@@ -472,4 +482,81 @@ test('reconcileAbandonedSessions leaves an already-closed row closing when the o
   assert.equal(store[0]?.reconcile_attempts, 1)
   assert.match(String(store[0]?.last_reconcile_error), /soroban rpc unavailable/)
   assert.match(String(stats.errors[0]?.reason), /on-chain outcome unknown/)
+})
+
+test('reconcileAbandonedSessions filters closing rows by updated_at before minIdleMs', async () => {
+  const payeeKeypair = Keypair.random()
+  const fresh = new Date().toISOString()
+  const { supabase, calls } = makeSupabaseMock([
+    closingSession(payeeKeypair, { updated_at: fresh }),
+    closingSession(payeeKeypair, {
+      channel_id: 'CSTALE',
+      channel_contract: 'CSTALE',
+      updated_at: new Date(Date.now() - 60_000).toISOString(),
+    }),
+  ])
+  const closedChannels: string[] = []
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    minIdleMs: 30_000,
+    channelClose: async ({ channel }) => {
+      closedChannels.push(channel)
+      return 'tx-hash'
+    },
+  })
+
+  // Only the row that has been sitting untouched for longer than minIdleMs is
+  // closed; the fresh one may be a session that resumed and kept paying (#811).
+  assert.deepEqual(closedChannels, ['CSTALE'])
+  assert.equal(stats.orphanedCount, 1)
+  assert.equal(stats.recoveredCount, 1)
+
+  assert.equal(calls.filter((call) => call.method === 'lt').length, 0)
+})
+
+test('reconcileAbandonedSessions retries a row it already attempted even when it just bumped updated_at', async () => {
+  const payeeKeypair = Keypair.random()
+  const { supabase, store } = makeSupabaseMock([
+    closingSession(payeeKeypair, { reconcile_attempts: 1, updated_at: new Date().toISOString() }),
+  ])
+  let closeCalls = 0
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    channelClose: async () => {
+      closeCalls++
+      return 'tx-hash'
+    },
+  })
+
+  assert.equal(stats.orphanedCount, 1)
+  assert.equal(closeCalls, 1)
+  assert.equal(store[0]?.status, 'closed')
+})
+
+test('reconcileAbandonedSessions closes a closing row once it is idle past the default window', async () => {
+  const payeeKeypair = Keypair.random()
+  const { supabase } = makeSupabaseMock([
+    // Older than the 30 minute default by a wide margin.
+    closingSession(payeeKeypair, { updated_at: new Date(Date.now() - 45 * 60_000).toISOString() }),
+  ])
+  const closedChannels: string[] = []
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    channelClose: async ({ channel }) => {
+      closedChannels.push(channel)
+      return 'tx-hash'
+    },
+  })
+
+  assert.deepEqual(closedChannels, ['CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUCAH'])
+  assert.equal(stats.recoveredCount, 1)
 })
