@@ -253,11 +253,11 @@ function makeApp(
   return app
 }
 
-function deleteClose(): Request {
+function deleteClose(amount = '5000'): Request {
   return new Request('http://localhost/price', {
     method: 'DELETE',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ amount: '5000', signature: 'ff'.repeat(32) }),
+    body: JSON.stringify({ amount, signature: 'ff'.repeat(32) }),
   })
 }
 
@@ -463,13 +463,13 @@ describe('routedockHono — vault session settlement on clean close', () => {
 
     await capturedCommit!({
       payload: {
-        amount: '4000',
+        amount: '6000',
         signature: 'bb'.repeat(32),
         ...signedVault(OTHER_VAULT, secondPayer),
       },
       source: secondPayer.publicKey(),
     })
-    const second = await app.request(deleteClose())
+    const second = await app.request(deleteClose('6000'))
     assert.equal(second.status, 200)
     assert.equal(waits.length, 2)
     await waits[1]
