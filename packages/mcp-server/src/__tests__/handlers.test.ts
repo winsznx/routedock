@@ -2,7 +2,12 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { Keypair } from '@stellar/stellar-sdk'
 import type { RouteDockManifest, EstimateCostResult } from '@routedock/routedock'
-import { RouteDockManifestError, RouteDockPaidResponseError, RouteDockPolicyRejectError } from '@routedock/routedock'
+import {
+  RouteDockManifestError,
+  RouteDockManifestTimeoutError,
+  RouteDockPaidResponseError,
+  RouteDockPolicyRejectError,
+} from '@routedock/routedock'
 import { USDC_ISSUERS } from '@routedock/routedock/network'
 import {
   handlePayForData,
@@ -247,6 +252,24 @@ function baseDeps(overrides: Partial<HandlerDeps> = {}): HandlerDeps {
 // ---------------------------------------------------------------------------
 
 describe('handlePayForData', () => {
+  it('returns a vault-refused tool error for a vault policy rejection', async () => {
+    const result = await handlePayForData(
+      { url: 'https://provider.example.com/data', max_amount: '1.00' },
+      baseDeps({
+        client: makeClient({
+          pay: async () => {
+            throw new RouteDockPolicyRejectError('vault_lifetime_cap_exceeded')
+          },
+        }),
+      }),
+    )
+    assert.equal(result.isError, true)
+    const body = parseResult(result) as { error: string }
+    assert.match(body.error, /Agent vault rejected this payment/)
+    assert.match(body.error, /vault_lifetime_cap_exceeded/)
+    assert.match(body.error, /Do not retry/)
+  })
+
   it('reports paid text data with its settlement hash and content type', async () => {
     // #given a paid provider response that contains text rather than JSON.
     const result = await handlePayForData(
@@ -448,6 +471,30 @@ describe('handlePayForData', () => {
 // ---------------------------------------------------------------------------
 
 describe('handleOpenSession', () => {
+  it('returns a tool error in agent-vault custody without opening a session', async () => {
+    let opened = 0
+    const client = {
+      ...makeClient({
+        openSession: async () => {
+          opened++
+          throw new Error('openSession must not run in agent-vault custody')
+        },
+      }),
+      custodyMode: 'agent-vault',
+    } as unknown as HandlerDeps['client']
+    const sessions = new Map()
+    const result = await handleOpenSession(
+      { url: 'https://provider.example.com/stream/orderbook' },
+      baseDeps({ client, openSessions: sessions }),
+      'secret123',
+    )
+    assert.equal(result.isError, true)
+    const body = parseResult(result) as any
+    assert.match(body.error, /agent-vault custody/)
+    assert.equal(opened, 0, 'openSession must not be called')
+    assert.equal(sessions.size, 0, 'no session may be stored')
+  })
+
   it('returns isError when COMMITMENT_SECRET is missing', async () => {
     const result = await handleOpenSession(
       { url: 'https://provider.example.com' },
@@ -477,9 +524,7 @@ describe('handleOpenSession', () => {
     const fakeManifest = {
       pricing: { 'mpp-session': { min_deposit: '10.0' } },
     }
-    const fetchManifest = async (_url: string) => ({
-      json: async () => fakeManifest,
-    })
+    const fetchManifest = async (_origin: string) => fakeManifest as unknown as RouteDockManifest
     const result = await handleOpenSession(
       { url: 'https://provider.example.com', initial_deposit: '1.0' },
       baseDeps({ fetchManifest }),
@@ -495,9 +540,7 @@ describe('handleOpenSession', () => {
       pricing: { 'mpp-session': { min_deposit: '1.0' } },
       endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
     }
-    const fetchManifest = async (_url: string) => ({
-      json: async () => fakeManifest,
-    })
+    const fetchManifest = async (_origin: string) => fakeManifest as unknown as RouteDockManifest
     const sessions = new Map()
     const result = await handleOpenSession(
       { url: 'https://provider.example.com', initial_deposit: '5.0' },
@@ -512,9 +555,7 @@ describe('handleOpenSession', () => {
     const fakeManifest = {
       pricing: { 'mpp-session-ws': { min_deposit: '10.0' } },
     }
-    const fetchManifest = async (_url: string) => ({
-      json: async () => fakeManifest,
-    })
+    const fetchManifest = async (_origin: string) => fakeManifest as unknown as RouteDockManifest
     const result = await handleOpenSession(
       { url: 'https://provider.example.com', initial_deposit: '1.0' },
       baseDeps({ fetchManifest }),
@@ -542,9 +583,9 @@ describe('handleOpenSession endpoint resolution', () => {
     const defaultClient = makeClient()
     const deps = baseDeps({
       openSessions,
-      fetchManifest: async (url: string) => {
-        manifestUrls.push(url)
-        return { json: async () => manifest }
+      fetchManifest: async (origin: string) => {
+        manifestUrls.push(origin)
+        return manifest as RouteDockManifest
       },
       client: makeClient({
         openSession: async (url: string) => {
@@ -573,7 +614,7 @@ describe('handleOpenSession endpoint resolution', () => {
     )
     assert.equal(result.isError, undefined)
     assert.deepEqual(openedUrls, ['https://provider.example.com/stream/orderbook'])
-    assert.deepEqual(manifestUrls, ['https://provider.example.com/.well-known/routedock.json'])
+    assert.deepEqual(manifestUrls, ['https://provider.example.com'])
     const body = parseResult(result) as { endpoint_url: string }
     assert.equal(body.endpoint_url, 'https://provider.example.com/stream/orderbook')
   })
@@ -1642,5 +1683,112 @@ describe('handlePayForData request options', () => {
     assert.deepEqual(props.method?.enum, ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
     assert.ok(props.headers)
     assert.ok(props.body)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// open_session manifest trust and deposit parsing (issue #825)
+// The min_deposit preflight used to be a raw fetch: no timeout, no status
+// check, no schema/signature validation and no payee binding, and the deposit
+// itself went through parseFloat. These pin the SDK path and exact stroops.
+// ---------------------------------------------------------------------------
+
+describe('handleOpenSession manifest trust (#825)', () => {
+  it('reports a 404 manifest as a manifest failure, not a JSON syntax error', async () => {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async () =>
+      new Response('<html>not found</html>', {
+        status: 404,
+        headers: { 'content-type': 'text/html' },
+      })) as unknown as typeof fetch
+    try {
+      const result = await handleOpenSession(
+        { url: 'https://missing-manifest.example.com', initial_deposit: '5.0' },
+        baseDeps(),
+        'secret123',
+      )
+      assert.equal(result.isError, true)
+      const body = parseResult(result) as any
+      assert.match(body.error, /manifest/i)
+      assert.doesNotMatch(body.error, /Unexpected token|JSON/)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+
+  it('turns a manifest timeout into a tool error instead of hanging', async () => {
+    const result = await handleOpenSession(
+      { url: 'https://slow-provider.example.com', initial_deposit: '5.0' },
+      baseDeps({
+        fetchManifest: async () => {
+          throw new RouteDockManifestTimeoutError('manifest fetch timed out after 5000ms')
+        },
+      }),
+      'secret123',
+    )
+    assert.equal(result.isError, true)
+    const body = parseResult(result) as any
+    assert.match(body.error, /did not answer in time/)
+  })
+
+  it('refuses a deposit that parseFloat would have accepted', async () => {
+    for (const bad of ['abc', '1,000', '-5.0']) {
+      const result = await handleOpenSession(
+        { url: 'https://provider.example.com', initial_deposit: bad },
+        baseDeps(),
+        'secret123',
+      )
+      assert.equal(result.isError, true, `initial_deposit ${JSON.stringify(bad)} must be rejected`)
+      const body = parseResult(result) as any
+      assert.match(body.error, /positive USDC amount/)
+    }
+  })
+
+  it('compares deposits in exact stroops, not floats', async () => {
+    const manifest = {
+      pricing: { 'mpp-session': { min_deposit: '0.3000001' } },
+      endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
+    } as unknown as RouteDockManifest
+    const below = await handleOpenSession(
+      { url: 'https://provider.example.com', initial_deposit: '0.3' },
+      baseDeps({ fetchManifest: async () => manifest }),
+      'secret123',
+    )
+    assert.equal(below.isError, true, '0.3 is below 0.3000001 in stroops')
+
+    const at = await handleOpenSession(
+      { url: 'https://provider.example.com', initial_deposit: '0.3000001' },
+      baseDeps({ fetchManifest: async () => manifest, openSessions: new Map() }),
+      'secret123',
+    )
+    assert.equal(at.isError, undefined)
+  })
+
+  it('treats min_deposit "0" as no minimum', async () => {
+    const manifest = {
+      pricing: { 'mpp-session': { min_deposit: '0' } },
+      endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
+    } as unknown as RouteDockManifest
+    const result = await handleOpenSession(
+      { url: 'https://provider.example.com', initial_deposit: '0.0000001' },
+      baseDeps({ fetchManifest: async () => manifest, openSessions: new Map() }),
+      'secret123',
+    )
+    assert.equal(result.isError, undefined)
+  })
+
+  it('rejects a manifest whose min_deposit cannot be parsed', async () => {
+    const manifest = {
+      pricing: { 'mpp-session': { min_deposit: 'ten' } },
+      endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
+    } as unknown as RouteDockManifest
+    const result = await handleOpenSession(
+      { url: 'https://provider.example.com', initial_deposit: '5.0' },
+      baseDeps({ fetchManifest: async () => manifest }),
+      'secret123',
+    )
+    assert.equal(result.isError, true)
+    const body = parseResult(result) as any
+    assert.match(body.error, /malformed min_deposit/)
   })
 })

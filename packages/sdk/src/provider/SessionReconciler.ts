@@ -15,6 +15,7 @@ import { usdcToStroops } from '../internal/usdc.js'
 import { hexToBytes } from '../internal/encoding.js'
 import { channelAuthorizer, formatMppError } from './mppCompatibility.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
+import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
 
 type Network = 'testnet' | 'mainnet'
 
@@ -55,9 +56,6 @@ export interface ReconciliationStats {
 }
 
 const DEFAULT_MAX_RECONCILE_ATTEMPTS = 5
-
-/** Matches the "channel already closed" wording mapped in mppCompatibility. */
-const ALREADY_CLOSED_PATTERN = /channel has been closed|channel is closed|already closed|finalized/i
 
 export function decimalToStroops(amountStr: string): bigint {
   return usdcToStroops(amountStr)
@@ -166,7 +164,7 @@ export async function reconcileAbandonedSessions(
         // A lost status update (or a DELETE close) leaves the channel closed
         // on-chain while the row is still `closing`. Self-heal instead of
         // retrying a close that can never succeed.
-        if (ALREADY_CLOSED_PATTERN.test(reason)) {
+        if (isChannelAlreadyClosed(err) || isChannelAlreadyClosed(reason)) {
           const { error: closeError } = await opts.supabase
             .from('sessions')
             .update({

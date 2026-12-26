@@ -443,15 +443,56 @@ test('a simulated Error(Contract, #4) becomes RouteDockPolicyRejectError', async
   }
 })
 
-test('simulated vault errors #3, #5 and #9 map to their policy reasons; other codes stay untyped', async () => {
+test('mapAgentVaultSimulationError maps every vault refusal code to its typed reason', async () => {
   const { mapAgentVaultSimulationError } = await import('../AgentVault.js')
-  const reason = (code: number) =>
-    mapAgentVaultSimulationError(new Error(`Error(Contract, #${code})`))?.reason
-  assert.equal(reason(3), 'vault_session_expired')
-  assert.equal(reason(5), 'vault_payee_not_allowed')
-  assert.equal(reason(9), 'vault_frozen')
-  assert.equal(reason(12), undefined)
-  assert.ok(mapAgentVaultSimulationError(new Error('Error(Contract, #4)')) instanceof AgentVaultPolicyError)
+  const map = (code: number) =>
+    mapAgentVaultSimulationError(new Error(`HostError: Error(Contract, #${code})`))
+  const reasons: Array<[number, string]> = [
+    [3, 'vault_session_expired'],
+    [4, 'vault_daily_cap_exceeded'],
+    [5, 'vault_payee_not_allowed'],
+    [6, 'vault_payee_cap_exceeded'],
+    [7, 'vault_lifetime_cap_exceeded'],
+    [9, 'vault_frozen'],
+    [10, 'vault_invalid_amount'],
+    [11, 'vault_unauthorized_function'],
+    [18, 'vault_storage_migration_required'],
+  ]
+  for (const [code, expected] of reasons) {
+    const mapped = map(code)
+    assert.ok(mapped instanceof AgentVaultPolicyError, `#${code} should map to AgentVaultPolicyError`)
+    assert.equal(mapped.reason, expected)
+    assert.equal(mapped.code, code)
+  }
+  assert.equal(map(12), undefined, 'unmapped contract errors stay untyped')
+  assert.equal(map(1), undefined, 'unmapped contract errors stay untyped')
+  assert.equal(mapAgentVaultSimulationError(new Error('network timeout')), undefined)
+})
+
+test('AgentVaultStellarScheme clamps maxTimeoutSeconds like the Nulth scheme', async () => {
+  const signer = createAgentVaultSigner({
+    mode: 'agent-vault',
+    vaultContract: VAULT,
+    agentSecret: Keypair.random(),
+  })
+  const seen: number[] = []
+  const io: NulthSchemeIo = {
+    async expirationLedger(_network, maxTimeoutSeconds) {
+      seen.push(maxTimeoutSeconds)
+      return EXPIRATION
+    },
+    async assemble() {
+      return new StubTransaction()
+    },
+  }
+
+  await new AgentVaultStellarScheme(signer, io).createPaymentPayload(2, {
+    ...requirements,
+    maxTimeoutSeconds: 15_552_000,
+  })
+
+  assert.equal(seen.length, 1)
+  assert.ok(seen[0]! <= 300, `expected the timeout to clamp to 300, got ${seen[0]}`)
 })
 
 test('agent-vault refuses the modes it cannot pay from the vault', async () => {
@@ -475,6 +516,14 @@ test('agent-vault refuses the modes it cannot pay from the vault', async () => {
 
 test('agent-vault config is validated up front', () => {
   const base = { wallet: Keypair.random(), network: 'testnet' as const }
+  assert.equal(new RouteDockClient(base).custodyMode, 'wallet')
+  assert.equal(
+    new RouteDockClient({
+      ...base,
+      vault: { mode: 'agent-vault', vaultContract: VAULT, agentSecret: Keypair.random() },
+    }).custodyMode,
+    'agent-vault',
+  )
   assert.throws(
     () => new RouteDockClient({ ...base, vault: { mode: 'agent-vault', vaultContract: PAYEE, agentSecret: Keypair.random() } }),
     /C\.\.\. strkey/,
