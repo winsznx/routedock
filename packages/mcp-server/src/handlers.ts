@@ -13,6 +13,7 @@
 
 import type {
   RouteDockClient,
+  RouteDockManifest,
   SessionHandle,
   PaymentMode,
   PaymentResult,
@@ -21,7 +22,15 @@ import type {
   ProviderRegistry,
   OriginLookupResult,
 } from '@routedock/routedock'
-import { RouteDockPaidResponseError, RouteDockPolicyRejectError, usdcToStroops } from '@routedock/routedock'
+import {
+  RouteDockManifestError,
+  RouteDockManifestTimeoutError,
+  RouteDockPaidResponseError,
+  RouteDockPolicyRejectError,
+  RouteDockSignatureError,
+  fetchManifest as sdkFetchManifest,
+  usdcToStroops,
+} from '@routedock/routedock'
 // Canonical network constants (issue #578): the server keeps one copy of the
 // Horizon URL and USDC issuer tables instead of its own next to the providers
 // and the SDK.
@@ -125,10 +134,14 @@ export interface HandlerDeps {
     loadAccount: (publicKey: string) => Promise<{ balances: HorizonBalance[] }>
   }
   /**
-   * Optional: override the fetch used by open_session's min_deposit preflight.
-   * When omitted the global fetch is used.
+   * Optional: override the SDK `fetchManifest` used by open_session's
+   * min_deposit preflight and bare-origin resolution (#825).
+   *
+   * The default is the SDK's own `fetchManifest`, so the handler reads the same
+   * validated, signature-checked, payee-bound, timed-out and cached manifest
+   * the session then pays under, instead of a second raw fetch.
    */
-  fetchManifest?: (url: string) => Promise<{ json: () => Promise<unknown> }>
+  fetchManifest?: (origin: string, expectedPayee?: string) => Promise<RouteDockManifest>
 }
 
 // ---------------------------------------------------------------------------
@@ -427,11 +440,39 @@ export interface OpenSessionArgs {
   initial_deposit?: string
 }
 
-/** The manifest fields open_session reads. The JSON is unverified, so every
- * field is treated as untrusted and checked before use. */
-interface OpenSessionManifest {
-  pricing?: Record<string, { min_deposit?: string }>
-  endpoints?: Record<string, { method?: unknown; path?: unknown }>
+/**
+ * `usdcToStroops` throws on a malformed amount; the open_session preflight wants
+ * a nullable result so it can answer with a tool error instead of a stack (#825).
+ */
+function stroopsOrNull(amount: string): bigint | null {
+  try {
+    return usdcToStroops(amount)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Turn a manifest failure from the SDK into a tool message, or return null when
+ * the error is something else and should keep propagating (#825).
+ */
+function manifestFailureMessage(error: unknown, origin: string): string | null {
+  if (error instanceof RouteDockManifestTimeoutError) {
+    return (
+      `Provider manifest at ${origin} did not answer in time. RouteDock aborts a manifest fetch ` +
+      `after its manifest timeout, so this provider is too slow to open a session against right now.`
+    )
+  }
+  if (error instanceof RouteDockSignatureError) {
+    return (
+      `Provider manifest at ${origin} failed signature verification. RouteDock will not open a ` +
+      `session against a manifest it cannot verify.`
+    )
+  }
+  if (error instanceof RouteDockManifestError) {
+    return `Provider manifest at ${origin} is not usable: ${error.message}`
+  }
+  return null
 }
 
 /**
@@ -444,7 +485,7 @@ interface OpenSessionManifest {
  */
 function resolveSessionEndpoint(
   origin: string,
-  manifest: OpenSessionManifest | null,
+  manifest: RouteDockManifest | null,
 ): { url: string } | { error: string } {
   const raw = manifest?.endpoints
   const endpoints =
@@ -524,34 +565,71 @@ export async function handleOpenSession(
   const isBareOrigin = parsed.pathname === '' || parsed.pathname === '/'
 
   // Fetched at most once and shared by the min_deposit check and endpoint resolution.
-  let cachedManifest: OpenSessionManifest | null | undefined
-  const loadManifest = async (): Promise<OpenSessionManifest | null> => {
-    if (cachedManifest === undefined) {
-      const fetcher = fetchManifest ?? ((u: string) => fetch(u))
-      const manifestResponse = await fetcher(`${origin}/.well-known/routedock.json`)
-      cachedManifest = (await manifestResponse.json()) as OpenSessionManifest | null
-    }
+  // This used to be a raw fetch with no timeout, no status check, no schema or
+  // signature validation and no payee binding, so a provider that stalled hung the
+  // tool forever and a provider that served different manifests to different
+  // requests controlled the path the session's vouchers went to (#825, #725).
+  const fetcher =
+    fetchManifest ?? ((o: string, payee?: string) => sdkFetchManifest(o, undefined, undefined, payee))
+  let cachedManifest: RouteDockManifest | undefined
+  const loadManifest = async (): Promise<RouteDockManifest> => {
+    cachedManifest ??= await fetcher(origin, payeeCheck.expectedPayee)
     return cachedManifest
   }
 
   if (initial_deposit) {
-    const manifest = await loadManifest()
+    // Exact stroops, the same converter pay_for_data uses for max_amount (#316).
+    // parseFloat accepted "1,000" as 1 and let "abc" (NaN) pass the guard.
+    const depositStroops = stroopsOrNull(initial_deposit)
+    if (depositStroops === null || depositStroops <= 0n) {
+      return err(
+        `initial_deposit must be a positive USDC amount with at most 7 decimals ` +
+          `(for example "5.0"), got ${JSON.stringify(initial_deposit)}`,
+      )
+    }
+
+    let manifest: RouteDockManifest
+    try {
+      manifest = await loadManifest()
+    } catch (error) {
+      const message = manifestFailureMessage(error, origin)
+      if (message) return err(message)
+      throw error
+    }
 
     const minDeposit =
-      manifest?.pricing?.['mpp-session']?.min_deposit ??
-      manifest?.pricing?.['mpp-session-ws']?.min_deposit
-    if (minDeposit && parseFloat(initial_deposit) < parseFloat(minDeposit)) {
-      return err(
-        `initial_deposit ${initial_deposit} is below this provider's min_deposit ${minDeposit}. ` +
-          `RouteDock channels are pre-deployed and funded out-of-band before the agent runs — ` +
-          `make sure the channel is funded with at least min_deposit before opening a session.`,
-      )
+      manifest.pricing?.['mpp-session']?.min_deposit ??
+      manifest.pricing?.['mpp-session-ws']?.min_deposit
+    if (minDeposit !== undefined) {
+      const minStroops = stroopsOrNull(minDeposit)
+      if (minStroops === null) {
+        return err(
+          `Provider manifest at ${origin} declares a malformed min_deposit ` +
+            `${JSON.stringify(minDeposit)}; RouteDock will not open a session against it.`,
+        )
+      }
+      // The manifest schema allows a non-negative price, so "0" means no minimum.
+      if (minStroops > 0n && depositStroops < minStroops) {
+        return err(
+          `initial_deposit ${initial_deposit} is below this provider's min_deposit ${minDeposit}. ` +
+            `RouteDock channels are pre-deployed and funded out-of-band before the agent runs — ` +
+            `make sure the channel is funded with at least min_deposit before opening a session.`,
+        )
+      }
     }
   }
 
   let endpointUrl = url
   if (isBareOrigin) {
-    const resolution = resolveSessionEndpoint(origin, await loadManifest())
+    let manifest: RouteDockManifest | null = null
+    try {
+      manifest = await loadManifest()
+    } catch (error) {
+      const message = manifestFailureMessage(error, origin)
+      if (message) return err(message)
+      throw error
+    }
+    const resolution = resolveSessionEndpoint(origin, manifest)
     if ('error' in resolution) {
       return err(resolution.error)
     }
