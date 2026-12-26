@@ -513,7 +513,7 @@ describe('handleOpenSession', () => {
     } as unknown as HandlerDeps['client']
     const sessions = new Map()
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com/stream/orderbook' },
+      { url: 'https://provider.example.com/stream/orderbook', max_rate: '0.01' },
       baseDeps({ client, openSessions: sessions }),
       'secret123',
     )
@@ -625,7 +625,7 @@ describe('handleOpenSession', () => {
         }),
         fetchManifest: async () => {
           manifestFetches++
-          return { json: async () => ({}) }
+          return {} as RouteDockManifest
         },
       })
       const args = {
@@ -1892,7 +1892,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
       })) as unknown as typeof fetch
     try {
       const result = await handleOpenSession(
-        { url: 'https://missing-manifest.example.com', initial_deposit: '5.0' },
+        { url: 'https://missing-manifest.example.com', max_rate: '0.01', initial_deposit: '5.0' },
         baseDeps(),
         'secret123',
       )
@@ -1907,7 +1907,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
 
   it('turns a manifest timeout into a tool error instead of hanging', async () => {
     const result = await handleOpenSession(
-      { url: 'https://slow-provider.example.com', initial_deposit: '5.0' },
+      { url: 'https://slow-provider.example.com', max_rate: '0.01', initial_deposit: '5.0' },
       baseDeps({
         fetchManifest: async () => {
           throw new RouteDockManifestTimeoutError('manifest fetch timed out after 5000ms')
@@ -1923,7 +1923,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
   it('refuses a deposit that parseFloat would have accepted', async () => {
     for (const bad of ['abc', '1,000', '-5.0']) {
       const result = await handleOpenSession(
-        { url: 'https://provider.example.com', initial_deposit: bad },
+        { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: bad },
         baseDeps(),
         'secret123',
       )
@@ -1939,14 +1939,14 @@ describe('handleOpenSession manifest trust (#825)', () => {
       endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
     } as unknown as RouteDockManifest
     const below = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '0.3' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '0.3' },
       baseDeps({ fetchManifest: async () => manifest }),
       'secret123',
     )
     assert.equal(below.isError, true, '0.3 is below 0.3000001 in stroops')
 
     const at = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '0.3000001' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '0.3000001' },
       baseDeps({ fetchManifest: async () => manifest, openSessions: new Map() }),
       'secret123',
     )
@@ -1959,7 +1959,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
       endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
     } as unknown as RouteDockManifest
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '0.0000001' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '0.0000001' },
       baseDeps({ fetchManifest: async () => manifest, openSessions: new Map() }),
       'secret123',
     )
@@ -1972,7 +1972,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
       endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
     } as unknown as RouteDockManifest
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '5.0' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '5.0' },
       baseDeps({ fetchManifest: async () => manifest }),
       'secret123',
     )

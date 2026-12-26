@@ -216,7 +216,11 @@ describe('pay_for_data / open_session bind the registered payee (#762)', () => {
       const deps = depsFor(new FixedRegistry([record(foreign.baseUrl)]), client)
 
       // #when the agent asks to open a session against the bare origin.
-      const result = await handleOpenSession({ url: foreign.baseUrl }, deps, 'SCOMMITMENT')
+      const result = await handleOpenSession(
+        { url: foreign.baseUrl, max_rate: '0.01' },
+        deps,
+        'SCOMMITMENT',
+      )
 
       // #then the manifest fails payee binding before endpoint resolution or openSession.
       assert.equal(result.isError, true)
