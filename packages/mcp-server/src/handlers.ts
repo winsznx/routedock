@@ -402,6 +402,20 @@ export async function handlePayForData(
     if (error instanceof RouteDockPolicyRejectError && error.reason === 'max_amount_exceeded') {
       return err('Provider cost exceeds max_amount ' + max_amount + ' USDC')
     }
+    // Vault policy rejections (#814) are final: the vault's on-chain policy
+    // refused the payee, amount, function or session window, so a retry simply
+    // fails again and burns another simulation. Report the reason and say so.
+    if (
+      error instanceof RouteDockPolicyRejectError &&
+      typeof error.reason === 'string' &&
+      error.reason.startsWith('vault_')
+    ) {
+      return err(
+        `Agent vault rejected this payment (${error.reason}): ${error.message} ` +
+          `Do not retry the same URL: the vault policy will reject it again. Raise the ` +
+          `vault's policy for this payee, amount or function, or pay another way.`,
+      )
+    }
     if (error instanceof RouteDockPaidResponseError) {
       return {
         content: [{ type: 'text', text: JSON.stringify({
@@ -557,6 +571,17 @@ export async function handleOpenSession(
     return err('COMMITMENT_SECRET environment variable is required for session mode')
   }
 
+  // Session vouchers are signed by the wallet key, not by the vault account, so
+  // opening one under agent-vault custody would pay from the wrong account
+  // (#814). Refuse instead of silently falling back to the hot wallet.
+  if (client.custodyMode === 'agent-vault') {
+    return err(
+      'open_session is not available in agent-vault custody: vouchers are signed by a wallet key, ' +
+        'not by the vault account. Use pay_for_data, which pays from the vault and enforces its ' +
+        'on-chain spend policies.',
+    )
+  }
+
   const payeeCheck = await registeredPayeeFor(url, deps)
   if ('error' in payeeCheck) return err(payeeCheck.error)
 
@@ -674,7 +699,14 @@ export async function handleStreamSession(
   deps: HandlerDeps,
 ): Promise<ToolResult> {
   const { channel_id, max_messages } = args
-  const { openSessions } = deps
+  const { client, openSessions } = deps
+
+  if (client.custodyMode === 'agent-vault') {
+    return err(
+      'stream_session is not available in agent-vault custody: session vouchers are signed by a ' +
+        'wallet key, not by the vault account. Use pay_for_data instead.',
+    )
+  }
 
   const session = openSessions.get(channel_id)
   if (!session) {
