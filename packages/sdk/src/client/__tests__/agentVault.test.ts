@@ -11,8 +11,17 @@ import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import test from 'node:test'
-import { Address, Keypair, Networks, hash, nativeToScVal, xdr } from '@stellar/stellar-sdk'
+import test, { after, before, beforeEach } from 'node:test'
+import {
+  Address,
+  Horizon,
+  Keypair,
+  Networks,
+  hash,
+  nativeToScVal,
+  rpc,
+  xdr,
+} from '@stellar/stellar-sdk'
 import type { handleSimulationResult } from '@x402/stellar'
 import type { PaymentRequirements } from '@x402/core/types'
 import {
@@ -32,6 +41,7 @@ import {
 import { RouteDockClient } from '../RouteDockClient.js'
 import { InMemorySpendStore } from '../../store/SpendStore.js'
 import {
+  RouteDockInsufficientBalanceError,
   RouteDockManifestError,
   RouteDockPolicyRejectError,
   RouteDockSignatureError,
@@ -352,7 +362,45 @@ function manifestHandler(manifest: RouteDockManifest) {
 }
 
 type ClientInternals = { keypair: Keypair; network: 'testnet' | 'mainnet'; x402: unknown }
-type ClientStatics = { _trustlineCache: Map<string, { exists: true; expiresAt: number }> }
+
+// The vault contract pays, so the balance preflight simulates the asset SAC's
+// `balance(vault)` through Soroban RPC. Horizon is stubbed to show only a native
+// balance (no USDC trustline) so the fee-payer path is never silently taken.
+let vaultBalance = 1_000_000n
+let horizonLoads = 0
+const rpcProto = rpc.Server.prototype as unknown as Record<string, unknown>
+const horizonProto = Horizon.Server.prototype as unknown as Record<string, unknown>
+const originalRpc = new Map<string, unknown>()
+const originalHorizon = new Map<string, unknown>()
+
+before(() => {
+  const rpcStubs: Record<string, unknown> = {
+    simulateTransaction: async () => ({
+      result: { retval: nativeToScVal(vaultBalance, { type: 'i128' }) },
+    }),
+  }
+  for (const [name, fn] of Object.entries(rpcStubs)) {
+    originalRpc.set(name, rpcProto[name])
+    rpcProto[name] = fn
+  }
+  originalHorizon.set('loadAccount', horizonProto.loadAccount)
+  horizonProto.loadAccount = async () => {
+    horizonLoads++
+    return {
+      balances: [{ asset_type: 'native', balance: '100.0000000' }],
+    }
+  }
+})
+
+after(() => {
+  for (const [name, fn] of originalRpc) rpcProto[name] = fn
+  for (const [name, fn] of originalHorizon) horizonProto[name] = fn
+})
+
+beforeEach(() => {
+  vaultBalance = 1_000_000n
+  horizonLoads = 0
+})
 
 function makeClient(): { client: RouteDockClient; paid: string[] } {
   const client = new RouteDockClient({
@@ -361,11 +409,6 @@ function makeClient(): { client: RouteDockClient; paid: string[] } {
     spendStore: new InMemorySpendStore({ warn: false }),
     vault: { mode: 'agent-vault', vaultContract: VAULT, agentSecret: Keypair.random() },
   })
-  const { keypair, network } = client as unknown as ClientInternals
-  ;(RouteDockClient as unknown as ClientStatics)._trustlineCache.set(
-    `${network}:${keypair.publicKey()}:USDC`,
-    { exists: true, expiresAt: Date.now() + 300_000 },
-  )
   return { client, paid: [] }
 }
 
@@ -419,6 +462,94 @@ test('RouteDockClient pays an x402 endpoint from the agent vault', async () => {
   }
 })
 
+test('agent-vault pays from a wallet with no USDC trustline', async () => {
+  const server = await startTestServer(manifestHandler(makeManifest()))
+  try {
+    const { client } = makeClient()
+    const tx = new StubTransaction()
+    const payers: string[] = []
+    installX402(client, tx, payers, '0.001')
+
+    // Horizon only reports a native balance (no USDC trustline) for the fee
+    // payer; the preflight must follow the vault, not that key.
+    const result = await client.pay(`${server.url}/test`, { maxAmount: '0.001' })
+
+    assert.equal(result.mode, 'x402')
+    assert.deepEqual(payers, [VAULT])
+    assert.equal(horizonLoads, 0, 'vault mode must not look up the fee-payer trustline on Horizon')
+  } finally {
+    await server.close()
+  }
+})
+
+test('an underfunded vault fails before signing and consumes no spend budget', async () => {
+  const server = await startTestServer(manifestHandler(makeManifest()))
+  try {
+    vaultBalance = 5_000n // below the 0.001 USDC (10,000 base units) price
+    const store = new InMemorySpendStore({ warn: false })
+    const client = new RouteDockClient({
+      wallet: Keypair.random(),
+      network: 'testnet',
+      spendCap: { daily: '1.00', asset: 'USDC' },
+      spendStore: store,
+      vault: { mode: 'agent-vault', vaultContract: VAULT, agentSecret: Keypair.random() },
+    })
+    const tx = new StubTransaction()
+    const payers: string[] = []
+    installX402(client, tx, payers, '0.001')
+
+    await assert.rejects(
+      () => client.pay(`${server.url}/test`, { maxAmount: '0.001' }),
+      (err: unknown) => {
+        assert.ok(err instanceof RouteDockInsufficientBalanceError, String(err))
+        assert.equal(err.payer, VAULT)
+        assert.equal(err.asset, 'USDC')
+        assert.equal(err.available, 5_000n)
+        assert.equal(err.required, 10_000n)
+        return true
+      },
+    )
+    assert.deepEqual(payers, [], 'nothing may be signed when the vault is short')
+    assert.deepEqual(tx.log, [], 'the payment transaction must not be assembled')
+    const state = await store.read()
+    assert.equal(state, null, 'the local reservation must not be consumed')
+  } finally {
+    await server.close()
+  }
+})
+
+test('the local spend cap is scoped to the vault contract, not the fee-payer wallet', async () => {
+  const server = await startTestServer(manifestHandler(makeManifest()))
+  try {
+    const OTHER_VAULT = 'CAFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQX4KO'
+    const sharedWallet = Keypair.random()
+    const store = new InMemorySpendStore({ warn: false })
+    const makeVaultClient = (wallet: Keypair, vaultContract: string) =>
+      new RouteDockClient({
+        wallet,
+        network: 'testnet',
+        spendCap: { daily: '1.00', asset: 'USDC' },
+        spendStore: store,
+        vault: { mode: 'agent-vault', vaultContract, agentSecret: Keypair.random() },
+      })
+
+    // Same fee payer, two different vaults: separate accumulators.
+    const first = makeVaultClient(sharedWallet, VAULT)
+    const second = makeVaultClient(sharedWallet, OTHER_VAULT)
+    installX402(first, new StubTransaction(), [], '0.001')
+
+    await first.pay(`${server.url}/test`, { maxAmount: '0.001' })
+    assert.equal((await first.getSpendStatus()).spentToday, '0.001')
+    assert.equal((await second.getSpendStatus()).spentToday, '0')
+
+    // Different fee payers, same vault: one shared accumulator.
+    const third = makeVaultClient(Keypair.random(), VAULT)
+    assert.equal((await third.getSpendStatus()).spentToday, '0.001')
+  } finally {
+    await server.close()
+  }
+})
+
 test('a simulated Error(Contract, #4) becomes RouteDockPolicyRejectError', async () => {
   const server = await startTestServer(manifestHandler(makeManifest()))
   try {
@@ -443,15 +574,56 @@ test('a simulated Error(Contract, #4) becomes RouteDockPolicyRejectError', async
   }
 })
 
-test('simulated vault errors #3, #5 and #9 map to their policy reasons; other codes stay untyped', async () => {
+test('mapAgentVaultSimulationError maps every vault refusal code to its typed reason', async () => {
   const { mapAgentVaultSimulationError } = await import('../AgentVault.js')
-  const reason = (code: number) =>
-    mapAgentVaultSimulationError(new Error(`Error(Contract, #${code})`))?.reason
-  assert.equal(reason(3), 'vault_session_expired')
-  assert.equal(reason(5), 'vault_payee_not_allowed')
-  assert.equal(reason(9), 'vault_frozen')
-  assert.equal(reason(12), undefined)
-  assert.ok(mapAgentVaultSimulationError(new Error('Error(Contract, #4)')) instanceof AgentVaultPolicyError)
+  const map = (code: number) =>
+    mapAgentVaultSimulationError(new Error(`HostError: Error(Contract, #${code})`))
+  const reasons: Array<[number, string]> = [
+    [3, 'vault_session_expired'],
+    [4, 'vault_daily_cap_exceeded'],
+    [5, 'vault_payee_not_allowed'],
+    [6, 'vault_payee_cap_exceeded'],
+    [7, 'vault_lifetime_cap_exceeded'],
+    [9, 'vault_frozen'],
+    [10, 'vault_invalid_amount'],
+    [11, 'vault_unauthorized_function'],
+    [18, 'vault_storage_migration_required'],
+  ]
+  for (const [code, expected] of reasons) {
+    const mapped = map(code)
+    assert.ok(mapped instanceof AgentVaultPolicyError, `#${code} should map to AgentVaultPolicyError`)
+    assert.equal(mapped.reason, expected)
+    assert.equal(mapped.code, code)
+  }
+  assert.equal(map(12), undefined, 'unmapped contract errors stay untyped')
+  assert.equal(map(1), undefined, 'unmapped contract errors stay untyped')
+  assert.equal(mapAgentVaultSimulationError(new Error('network timeout')), undefined)
+})
+
+test('AgentVaultStellarScheme clamps maxTimeoutSeconds like the Nulth scheme', async () => {
+  const signer = createAgentVaultSigner({
+    mode: 'agent-vault',
+    vaultContract: VAULT,
+    agentSecret: Keypair.random(),
+  })
+  const seen: number[] = []
+  const io: NulthSchemeIo = {
+    async expirationLedger(_network, maxTimeoutSeconds) {
+      seen.push(maxTimeoutSeconds)
+      return EXPIRATION
+    },
+    async assemble() {
+      return new StubTransaction()
+    },
+  }
+
+  await new AgentVaultStellarScheme(signer, io).createPaymentPayload(2, {
+    ...requirements,
+    maxTimeoutSeconds: 15_552_000,
+  })
+
+  assert.equal(seen.length, 1)
+  assert.ok(seen[0]! <= 300, `expected the timeout to clamp to 300, got ${seen[0]}`)
 })
 
 test('agent-vault refuses the modes it cannot pay from the vault', async () => {
@@ -475,6 +647,14 @@ test('agent-vault refuses the modes it cannot pay from the vault', async () => {
 
 test('agent-vault config is validated up front', () => {
   const base = { wallet: Keypair.random(), network: 'testnet' as const }
+  assert.equal(new RouteDockClient(base).custodyMode, 'wallet')
+  assert.equal(
+    new RouteDockClient({
+      ...base,
+      vault: { mode: 'agent-vault', vaultContract: VAULT, agentSecret: Keypair.random() },
+    }).custodyMode,
+    'agent-vault',
+  )
   assert.throws(
     () => new RouteDockClient({ ...base, vault: { mode: 'agent-vault', vaultContract: PAYEE, agentSecret: Keypair.random() } }),
     /C\.\.\. strkey/,

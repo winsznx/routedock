@@ -56,7 +56,7 @@ export type X402PreSignHook = (
 
 /** Outcome of the retried unpaid probe. */
 type ProbeOutcome =
-  | { kind: 'free'; data: unknown }
+  | { kind: 'free'; response: Response }
   | { kind: 'payment-required'; init: Response }
 
 export class X402Client {
@@ -129,30 +129,37 @@ export class X402Client {
             init,
           )
         }
-        let data: unknown
-        try {
-          data = await init.json()
-        } catch {
-          throw new RouteDockManifestError(
-            `Failed to parse JSON from non-402 response (HTTP ${init.status})`,
-          )
-        }
         // A paywalled route answering the unpaid probe with 2xx makes this the
-        // free path — nothing is paid, so txHash stays null and amount '0'.
+        // free path — nothing is paid, so paid stays false, txHash null and
+        // amount '0'. The body is read through readPaymentResponse so a text,
+        // CSV or HTML free route returns its payload with contentType instead
+        // of a JSON parse failure (#817, same rule as the paid path in #713).
         // #553: log it, because a silently-open paywall is otherwise invisible.
         this.logger?.(
           'debug',
           '[x402] unpaid probe returned non-402 success — serving as free response',
           { status: init.status },
         )
-        return { kind: 'free', data }
+        return { kind: 'free', response: init }
       }
 
       return { kind: 'payment-required', init }
     }, this.retryPolicy)
 
     if (probe.kind === 'free') {
-      return { data: probe.data, txHash: null, mode: 'x402', amount: '0', timestamp: Date.now() }
+      // Nothing was signed, so this is not a payment: `paid: false` and amount
+      // '0' let RouteDockClient.pay() release the spend reservation. The body goes
+      // through readPaymentResponse so a free text/CSV/HTML route returns its
+      // payload with contentType instead of a JSON parse error (#817).
+      const freeBody = await readPaymentResponse(probe.response)
+      return {
+        ...freeBody,
+        txHash: null,
+        mode: 'x402',
+        amount: '0',
+        paid: false,
+        timestamp: Date.now(),
+      }
     }
 
     const init = probe.init
@@ -274,6 +281,6 @@ export class X402Client {
     const body = await readPaymentResponse(settled, {
       txHash, mode: 'x402', amount: signedAmount,
     })
-    return { ...body, txHash, mode: 'x402', amount: signedAmount, timestamp: Date.now() }
+    return { ...body, txHash, mode: 'x402', amount: signedAmount, paid: true, timestamp: Date.now() }
   }
 }
