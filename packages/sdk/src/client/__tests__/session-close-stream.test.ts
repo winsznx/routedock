@@ -855,32 +855,48 @@ describe('In-flight HTTP voucher requests and settlement snapshot on close() (#8
     const { gate, handler } = createDeferred402Fetch()
     scriptedHttpFetches.push(handler)
 
-    const handle = await openHandle({ maxDurationMs: 25 }, async () => {
-      spendChecks++
-    })
-    const autoClosed = new Promise<SessionCloseResult>((resolve) => {
-      handle.on('session:closed', (payload) => resolve(payload))
-    })
+    // MppSessionClient calls `.unref()` on its maxDurationMs safety timer so
+    // idle sessions do not hold production processes open. Keep a ref'd timer
+    // active while awaiting `session:closed` so Node 22's test runner does not
+    // drain the event loop before the unref'd auto-close timer fires.
+    const keepEventLoopAlive = setInterval(() => undefined, 10)
+    try {
+      const handle = await openHandle({ maxDurationMs: 25 }, async () => {
+        spendChecks++
+      })
+      const autoClosed = new Promise<SessionCloseResult>((resolve, reject) => {
+        const failTimer = setTimeout(
+          () => reject(new Error('Timed out waiting for maxDurationMs session:closed event')),
+          2_000,
+        )
+        handle.on('session:closed', (payload) => {
+          clearTimeout(failTimer)
+          resolve(payload)
+        })
+      })
 
-    const iter = handle.stream()[Symbol.asyncIterator]()
-    const pendingPull = iter.next()
-    await gate.started
-    assert.equal(gate.signal()?.aborted, false)
+      const iter = handle.stream()[Symbol.asyncIterator]()
+      const pendingPull = iter.next()
+      await gate.started
+      assert.equal(gate.signal()?.aborted, false)
 
-    // #when the maxDurationMs timer fires auto-close and the 402 arrives afterwards
-    const closeResult = await autoClosed
-    assert.equal(gate.signal()?.aborted, true, 'timer auto-close aborts pending HTTP request')
+      // #when the maxDurationMs timer fires auto-close and the 402 arrives afterwards
+      const closeResult = await autoClosed
+      assert.equal(gate.signal()?.aborted, true, 'timer auto-close aborts pending HTTP request')
 
-    gate.release402()
-    await gate.settled
+      gate.release402()
+      await gate.settled
 
-    // #then zero credentials were signed, zero spend checks ran, and settlement stays at 0
-    await assert.rejects(() => pendingPull, isSessionClosed)
-    assert.equal(httpCreateCredentialCallCount, 0)
-    assert.equal(spendChecks, 0)
-    assert.equal(prepareCommitmentAmounts[0], 0n)
-    assert.equal(deleteRecords[0]?.amount, '0')
-    assert.equal(usdcToStroops(closeResult.totalPaid), 0n)
+      // #then zero credentials were signed, zero spend checks ran, and settlement stays at 0
+      await assert.rejects(() => pendingPull, isSessionClosed)
+      assert.equal(httpCreateCredentialCallCount, 0)
+      assert.equal(spendChecks, 0)
+      assert.equal(prepareCommitmentAmounts[0], 0n)
+      assert.equal(deleteRecords[0]?.amount, '0')
+      assert.equal(usdcToStroops(closeResult.totalPaid), 0n)
+    } finally {
+      clearInterval(keepEventLoopAlive)
+    }
   })
 
   test('runClose snapshots currentCumulative so prepare_commitment, DELETE amount, and totalPaid match even if a signing event fires mid-close', async () => {
