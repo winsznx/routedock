@@ -1,6 +1,7 @@
 import path from 'node:path'
 import os from 'node:os'
 import { StrKey } from '@stellar/stellar-sdk'
+import type { AgentVaultConfig } from '@routedock/routedock'
 import pkg from '../package.json' with { type: 'json' }
 
 export const SERVER_NAME = '@routedock/mcp-server'
@@ -18,6 +19,12 @@ export interface McpEnvConfig {
   spendStorePath: string
   /** Stellar accounts whose `routedock_endpoint` data entry lists a provider on-chain. */
   registryAccounts: string[]
+  /**
+   * Agent vault custody (#814). Set when ROUTEDOCK_VAULT_CONTRACT and
+   * ROUTEDOCK_AGENT_SECRET are both present; otherwise payments are signed by
+   * the wallet key.
+   */
+  vault?: AgentVaultConfig | undefined
   /** Allow unbound payments when configured registry lookup is unavailable (default false). */
   registryFailOpen?: boolean
 }
@@ -101,6 +108,7 @@ export function parseEnv(
     }
   }
 
+  const vault = parseAgentVaultConfig(env)
   const registryFailOpen = env.ROUTEDOCK_REGISTRY_FAIL_OPEN === 'true'
 
   return {
@@ -112,6 +120,44 @@ export function parseEnv(
     routedockDailyCap,
     spendStorePath,
     registryAccounts,
+    vault,
     ...(registryFailOpen ? { registryFailOpen: true } : {}),
   }
+}
+
+/**
+ * Parse the optional agent-vault custody settings (#814).
+ *
+ * The MCP server used to be wallet-only: `vault` was never passed to
+ * `RouteDockClient`, so an operator holding an AgentVault contract had no way to
+ * pay from it. Both variables are required together — a vault address with a
+ * wallet secret would silently keep paying from the hot wallet, which is exactly
+ * the custody mistake this mode exists to avoid.
+ *
+ * Only shapes are validated here; the secret is checked for an `S` prefix and
+ * never echoed back.
+ */
+export function parseAgentVaultConfig(env: NodeJS.ProcessEnv): AgentVaultConfig | undefined {
+  const vaultContract = env.ROUTEDOCK_VAULT_CONTRACT?.trim()
+  const agentSecret = env.ROUTEDOCK_AGENT_SECRET?.trim()
+
+  if (!vaultContract && !agentSecret) return undefined
+
+  if (!vaultContract || !agentSecret) {
+    throw new Error(
+      'ROUTEDOCK_VAULT_CONTRACT and ROUTEDOCK_AGENT_SECRET must be set together: the vault account pays and the agent key signs its __check_auth',
+    )
+  }
+  if (!StrKey.isValidContract(vaultContract)) {
+    throw new Error(
+      'Invalid ROUTEDOCK_VAULT_CONTRACT: expected a Soroban contract address (C... strkey)',
+    )
+  }
+  if (!agentSecret.startsWith('S') || !StrKey.isValidEd25519SecretSeed(agentSecret)) {
+    throw new Error(
+      'Invalid ROUTEDOCK_AGENT_SECRET: expected a Stellar secret key (S...); it is never printed',
+    )
+  }
+
+  return { mode: 'agent-vault', vaultContract, agentSecret }
 }

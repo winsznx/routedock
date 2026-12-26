@@ -288,6 +288,15 @@ export class RouteDockClient {
     this.session = new MppSessionClient(this.keypair, this.network, retryPolicy, undefined, this.logger)
   }
 
+  /**
+   * Which key pays: `agent-vault` pays from the vault contract and signs its
+   * `__check_auth` with the agent key, `nulth` pays with a Nulth ZK account,
+   * and `wallet` pays directly from the wallet secret.
+   */
+  get custodyMode(): 'wallet' | 'nulth' | 'agent-vault' {
+    return this.vault?.mode ?? 'wallet'
+  }
+
   /** Fetch manifest and select mode — shared by pay() and estimateCost(). */
   private async _resolveManifest(
     url: string,

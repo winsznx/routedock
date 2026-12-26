@@ -48,6 +48,14 @@ ROUTEDOCK_DAILY_CAP="1.00" # Required: Maximum daily spend in USDC
 # Optional (for session mode)
 COMMITMENT_SECRET="S..."  # Ed25519 secret for channel commitments
 
+# Optional (AgentVault custody). Set both together; otherwise payments use the wallet key.
+# The vault contract pays and enforces its on-chain spend policies, while the agent key
+# signs the vault's __check_auth. STELLAR_SECRET is still required: in this mode the
+# wallet only pays transaction fees. Session tools (open_session, stream_session) are
+# not available in vault custody.
+ROUTEDOCK_VAULT_CONTRACT="C..."  # AgentVault contract address (C... strkey)
+ROUTEDOCK_AGENT_SECRET="S..."    # Agent key registered on the vault
+
 # Optional (for provider registry). Configure Supabase, on-chain accounts, or both.
 ROUTEDOCK_REGISTRY_ACCOUNTS="G...,G..."  # Stellar accounts that registered providers on-chain
 SUPABASE_URL="https://..."
