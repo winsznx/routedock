@@ -1065,6 +1065,8 @@ export {
 export {
   reconcileAbandonedSessions,
   runStartupReconciliation,
+  type ClosedChannelObservation,
+  type ClosedChannelReader,
   type SessionReconcilerOptions,
   type ReconciliationStats,
 } from './SessionReconciler.js'

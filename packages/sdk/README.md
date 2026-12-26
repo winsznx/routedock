@@ -584,6 +584,16 @@ Trigger it on a schedule in `wrangler.jsonc`:
 }
 ```
 
+When `close()` reports that the channel is already closed on-chain, the
+reconciler reads the channel's `withdrawn()` state and settlement events through
+the same Soroban RPC instead of trusting the error wording. A channel that paid
+this payee is marked `closed`, with `settlement_tx_hash` filled when the
+settlement event is still inside RPC event retention. A channel the funder
+refunded is marked `refunded` (migration `010_session_refunded_status.sql`) and
+is not counted as revenue. If the on-chain read fails, the row stays `closing`
+and follows the normal retry/attempt limit. `public_dashboard_stats.total_settled`
+counts only `closed` rows with a non-null `settlement_tx_hash`.
+
 ### Registering in discovery
 
 A provider doesn't show up in the discovery registry unless it registers
