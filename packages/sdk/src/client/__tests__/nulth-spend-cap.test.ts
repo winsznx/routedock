@@ -11,13 +11,14 @@
  */
 
 import assert from 'node:assert/strict'
-import { before, describe, it, mock } from 'node:test'
+import { after, before, beforeEach, describe, it, mock } from 'node:test'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { Keypair } from '@stellar/stellar-sdk'
-import { InMemorySpendStore } from '../../store/SpendStore.js'
+import { Horizon, Keypair, nativeToScVal, rpc } from '@stellar/stellar-sdk'
+import { InMemorySpendStore, spendScopeKey } from '../../store/SpendStore.js'
 import { RouteDockPolicyRejectError, RouteDockManifestError } from '../../errors.js'
 import { signManifest } from '../../manifest/sign.js'
+import { USDC_ISSUERS } from '../../network.js'
 import type { RouteDockManifest, PaymentResult } from '../../types.js'
 
 const PAYEE_KEYPAIR = Keypair.random()
@@ -123,20 +124,50 @@ type ClientInternals = {
   vault: unknown
 }
 
-type ClientStatics = {
-  _trustlineCache: Map<string, { exists: true; expiresAt: number }>
-}
-
 const internals = (client: InstanceType<typeof RouteDockClient>): ClientInternals =>
   client as unknown as ClientInternals
 
-function stubTrustlineCache(client: InstanceType<typeof RouteDockClient>): void {
-  const { keypair, network } = internals(client)
-  ;(RouteDockClient as unknown as ClientStatics)._trustlineCache.set(
-    `${network}:${keypair.publicKey()}:USDC`,
-    { exists: true, expiresAt: Date.now() + 300_000 },
-  )
-}
+// Nulth pays from the vault contract, so the balance preflight simulates the
+// asset SAC's `balance(vault)` through Soroban RPC rather than a Horizon
+// trustline lookup on the fee-payer wallet.
+let vaultBalance = 1_000_000n
+const rpcProto = rpc.Server.prototype as unknown as Record<string, unknown>
+const horizonProto = Horizon.Server.prototype as unknown as Record<string, unknown>
+const originalRpc = new Map<string, unknown>()
+const originalHorizon = new Map<string, unknown>()
+
+before(() => {
+  const stubs: Record<string, unknown> = {
+    simulateTransaction: async () => ({
+      result: { retval: nativeToScVal(vaultBalance, { type: 'i128' }) },
+    }),
+  }
+  for (const [name, fn] of Object.entries(stubs)) {
+    originalRpc.set(name, rpcProto[name])
+    rpcProto[name] = fn
+  }
+  originalHorizon.set('loadAccount', horizonProto.loadAccount)
+  horizonProto.loadAccount = async () => ({
+    balances: [
+      { asset_type: 'native', balance: '100.0000000' },
+      {
+        asset_type: 'credit_alphanum4',
+        asset_code: 'USDC',
+        asset_issuer: USDC_ISSUERS.testnet,
+        balance: '100.0000000',
+      },
+    ],
+  })
+})
+
+after(() => {
+  for (const [name, fn] of originalRpc) rpcProto[name] = fn
+  for (const [name, fn] of originalHorizon) horizonProto[name] = fn
+})
+
+beforeEach(() => {
+  vaultBalance = 1_000_000n
+})
 
 function fakeResult(mode: PaymentResult['mode'], amount: string): PaymentResult {
   return {
@@ -191,7 +222,6 @@ describe('RouteDockClient — nulth vault spend cap (#396)', () => {
     const server = await startTestServer(makeManifestHandler(makeManifest()))
     try {
       const client = makeClient({ spendCap: { daily: '0.0005' } })
-      stubTrustlineCache(client)
       installFakeX402(client)
       prepareCalls = 0
       x402PayCalls = 0
@@ -220,7 +250,6 @@ describe('RouteDockClient — nulth vault spend cap (#396)', () => {
       const client = makeClient({
         spendCap: { daily: '1.00', endpointCaps: { [server.url]: '0.0005' } },
       })
-      stubTrustlineCache(client)
       installFakeX402(client)
       prepareCalls = 0
       x402PayCalls = 0
@@ -243,12 +272,13 @@ describe('RouteDockClient — nulth vault spend cap (#396)', () => {
 
   // ── 3. A successful vault payment is committed to the accumulator ───────────
 
-  it('records vault spend so it counts against a later non-vault payment', async () => {
+  it('records vault spend under the vault contract scope, separate from the fee-payer wallet', async () => {
     const server = await startTestServer(makeManifestHandler(makeManifest()))
     try {
       const store = new InMemorySpendStore({ warn: false })
+      const feePayer = Keypair.random()
       const client = new RouteDockClient({
-        wallet: Keypair.random(),
+        wallet: feePayer,
         network: 'testnet',
         spendCap: { daily: '0.0015', asset: 'USDC' },
         spendStore: store,
@@ -260,7 +290,6 @@ describe('RouteDockClient — nulth vault spend cap (#396)', () => {
           dailyCapUsdc: '1.00',
         },
       })
-      stubTrustlineCache(client)
       installFakeX402(client)
       prepareCalls = 0
       x402PayCalls = 0
@@ -269,22 +298,19 @@ describe('RouteDockClient — nulth vault spend cap (#396)', () => {
       assert.equal(first.amount, '0.001')
       assert.equal(prepareCalls, 1, 'the vault path was actually taken')
 
-      const afterVault = await store.read()
+      const afterVault = await store.read(spendScopeKey('testnet', NULTH, 'USDC'))
       assert.ok(afterVault)
-      assert.equal(afterVault.totalMicros, '10000', 'vault spend must be recorded')
+      assert.equal(afterVault.totalMicros, '10000', 'vault spend must be recorded under the vault scope')
 
-      // Switch to the non-vault path: the remaining cap is 0.0005, so another
-      // 0.001 payment must be refused. This fails if vault spend was never
-      // committed to the shared accumulator.
+      // The fee-payer wallet is not the payer in nulth mode, so its own scope
+      // stays untouched and a non-vault client sharing the store has its own cap.
+      const walletScope = await store.read(spendScopeKey('testnet', feePayer.publicKey(), 'USDC'))
+      assert.equal(walletScope, null, 'the fee-payer wallet must not accumulate vault spend')
       internals(client).vault = undefined
-      let caught: unknown
-      try {
-        await client.pay(`${server.url}/test`)
-      } catch (err) {
-        caught = err
-      }
-      assert.ok(caught instanceof RouteDockPolicyRejectError)
-      assert.equal((caught as RouteDockPolicyRejectError).reason, 'local_daily_cap_exceeded')
+      await client.pay(`${server.url}/test`)
+      const afterWallet = await store.read(spendScopeKey('testnet', feePayer.publicKey(), 'USDC'))
+      assert.ok(afterWallet)
+      assert.equal(afterWallet.totalMicros, '10000', 'non-vault spend uses the wallet scope')
     } finally {
       await server.close()
     }
@@ -309,7 +335,6 @@ describe('RouteDockClient — nulth vault spend cap (#396)', () => {
           dailyCapUsdc: '1.00',
         },
       })
-      stubTrustlineCache(client)
       installFakeX402(client)
       prepareCalls = 0
       x402PayCalls = 0
@@ -364,7 +389,6 @@ describe('RouteDockClient — nulth vault spend cap (#396)', () => {
           dailyCapUsdc: '1.00',
         },
       })
-      stubTrustlineCache(client)
       installFakeX402(client)
 
       let caught: unknown
@@ -390,7 +414,6 @@ describe('RouteDockClient — nulth vault per-payment ceiling (#725)', () => {
     const server = await startTestServer(makeManifestHandler(makeManifest()))
     try {
       const client = makeClient({ spendCap: { daily: '1' } })
-      stubTrustlineCache(client)
       installFakeX402(client)
       prepareCalls = 0
       x402PayCalls = 0
@@ -411,7 +434,6 @@ describe('RouteDockClient — nulth vault per-payment ceiling (#725)', () => {
     const server = await startTestServer(makeManifestHandler(makeManifest()))
     try {
       const client = makeClient({ spendCap: { daily: '1' } })
-      stubTrustlineCache(client)
       prepareCalls = 0
       prepareImpl = async () => ({ signer: { kind: 'fake-nulth-signer' }, config: {} })
       let ceiling: string | undefined

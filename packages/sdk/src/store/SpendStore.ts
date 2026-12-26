@@ -76,14 +76,15 @@ export function parseDailySpend(value: unknown): DailySpend | null {
 
 /**
  * Identifies whose spend an accumulator belongs to. `RouteDockClient` derives it
- * from the network, the paying wallet and the cap asset, so clients that share
- * one backing store never share a cap.
+ * from the network, the paying address (the vault contract in vault custody
+ * modes) and the cap asset, so clients that share one backing store never share
+ * a cap.
  */
 export type SpendScope = string
 
-/** Build the {@link SpendScope} key `${network}:${walletPublicKey}:${asset}`. */
-export function spendScopeKey(network: string, walletPublicKey: string, asset: string): SpendScope {
-  return `${network}:${walletPublicKey}:${asset}`
+/** Build the {@link SpendScope} key `${network}:${payerAddress}:${asset}`. */
+export function spendScopeKey(network: string, payerAddress: string, asset: string): SpendScope {
+  return `${network}:${payerAddress}:${asset}`
 }
 
 // ── Interface ──────────────────────────────────────────────────────────────────
@@ -105,13 +106,14 @@ export function spendScopeKey(network: string, walletPublicKey: string, asset: s
  * likewise treat a missing record as `null` and a damaged one as an error.
  *
  * ### Per-scope accounting
- * A cap bounds one wallet's spend on one network in one asset. `RouteDockClient`
- * therefore passes a {@link SpendScope} (`${network}:${walletPublicKey}:${asset}`)
- * to every call, and a store must keep a separate accumulator per scope: a
- * testnet run must not eat into a mainnet budget, and two wallets sharing one
- * file must not share one cap. The `scope` argument is optional so a custom store
- * written against the older single-accumulator shape still compiles and keeps
- * working, but it then pools every client that uses it into one cap.
+ * A cap bounds one paying account's spend on one network in one asset.
+ * `RouteDockClient` therefore passes a {@link SpendScope}
+ * (`${network}:${payerAddress}:${asset}`) to every call, and a store must keep
+ * a separate accumulator per scope: a testnet run must not eat into a mainnet
+ * budget, and two payers sharing one file must not share one cap. The `scope`
+ * argument is optional so a custom store written against the older
+ * single-accumulator shape still compiles and keeps working, but it then pools
+ * every client that uses it into one cap.
  *
  * ### Sharing a store between processes
  * The client serializes its own read → check → write with an in-memory mutex,

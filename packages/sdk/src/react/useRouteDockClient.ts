@@ -17,8 +17,10 @@ import { InMemorySpendStore } from '../store/SpendStore.js'
  * the client will be rebuilt on every render.
  *
  * When `spendStore` is omitted, a default `InMemorySpendStore` is preserved in a
- * ref per `(network, wallet)` across rebuilds so rerenders that change fields
- * like `expectedPayee` or `logger` do not reset the daily spend accumulator.
+ * ref per `(network, payer)` across rebuilds, where the payer is the vault
+ * contract in vault custody modes and the wallet public key otherwise, so
+ * rerenders that change fields like `expectedPayee`, `logger`, or only the
+ * fee-payer key of a shared vault do not reset the daily spend accumulator.
  * Reloading the page still resets the in-memory cap; pass a durable
  * `spendStore` for persistence across reloads.
  *
@@ -52,7 +54,13 @@ export function useRouteDockClient(config: RouteDockClientConfig): RouteDockClie
           typeof config.wallet === 'string'
             ? Keypair.fromSecret(config.wallet).publicKey()
             : (config.wallet as Keypair).publicKey()
-        const scopeKey = `${config.network}:${walletPublicKey}`
+        const payerAddress =
+          config.vault?.mode === 'agent-vault'
+            ? config.vault.vaultContract
+            : config.vault?.mode === 'nulth'
+              ? config.vault.nulthAccount
+              : walletPublicKey
+        const scopeKey = `${config.network}:${payerAddress}`
         let fallbackStore = defaultStoresRef.current.get(scopeKey)
         if (!fallbackStore) {
           fallbackStore = new InMemorySpendStore({
