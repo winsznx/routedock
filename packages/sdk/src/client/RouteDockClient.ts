@@ -1,4 +1,4 @@
-import { Keypair, Horizon } from '@stellar/stellar-sdk'
+import { Keypair, Horizon, StrKey } from '@stellar/stellar-sdk'
 import { fetchManifest, selectMode, invalidateManifest as evictManifest, assertManifestValid, assertEndpointActive, type ModeSelectOptions, type RouteDockLogger } from './ModeRouter.js'
 import { X402Client, type X402PreSignHook } from './x402Client.js'
 import { MppChargeClient } from './MppChargeClient.js'
@@ -12,7 +12,13 @@ import {
 } from './AgentVault.js'
 import { prepareNulthSigner, NulthPolicyError, type NulthVaultConfig } from './NulthVault.js'
 import type { PaymentResult, SessionHandle, SessionOptions, RouteDockManifest, PaymentMode, EstimateCostResult, PreflightResult, UrlPreflightResult, PreflightModeCost, AssetConfig } from '../types.js'
-import { RouteDockManifestError, RouteDockPaidResponseError, RouteDockPolicyRejectError, RouteDockTrustlineError } from '../errors.js'
+import {
+  RouteDockInsufficientBalanceError,
+  RouteDockManifestError,
+  RouteDockPaidResponseError,
+  RouteDockPolicyRejectError,
+  RouteDockTrustlineError,
+} from '../errors.js'
 import type { RetryPolicy } from '../internal/retry.js'
 import { USDC_ISSUERS, usdcToStroops, stroopsToUsdc } from '../internal/usdc.js'
 import { HORIZON_URLS } from '../network.js'
@@ -297,6 +303,18 @@ export class RouteDockClient {
     return this.vault?.mode ?? 'wallet'
   }
 
+  /**
+   * The account that actually pays: the vault contract in `agent-vault` and
+   * `nulth` custody modes, or the wallet public key otherwise. In vault modes
+   * the configured `wallet` is only the fee payer, so the balance/trustline
+   * preflight and the local spend cap follow this address instead.
+   */
+  get payerAddress(): string {
+    if (this.vault?.mode === 'agent-vault') return this.vault.vaultContract
+    if (this.vault?.mode === 'nulth') return this.vault.nulthAccount
+    return this.keypair.publicKey()
+  }
+
   /** Fetch manifest and select mode — shared by pay() and estimateCost(). */
   private async _resolveManifest(
     url: string,
@@ -359,7 +377,12 @@ export class RouteDockClient {
         }
     this._assertAssetContract(manifest, selected)
     const selectedAsset = selected.asset
-    await this._checkTrustline(manifest, selectedAsset, this._resolveAssetIssuer(manifest, selected))
+    await this._checkTrustline(
+      manifest,
+      selectedAsset,
+      this._resolveAssetIssuer(manifest, selected),
+      selected.asset_contract,
+    )
     return {
       hasTrustline: true,
       asset: selectedAsset,
@@ -418,17 +441,41 @@ export class RouteDockClient {
   }
 
   /**
-   * Verify via Horizon that the payer account has a trustline for the
-   * payment asset declared in the manifest. Throws RouteDockTrustlineError
-   * with an exact Stellar CLI change-trust remediation command when the
-   * trustline is missing. Results are cached per (account, asset) so the
-   * per-payment overhead is one RPC call amortized to zero after the first.
+   * Verify that the payer can hold the payment asset declared in the manifest.
+   *
+   * For a `G...` payer this loads the account from Horizon and throws
+   * RouteDockTrustlineError with an exact Stellar CLI change-trust remediation
+   * command when the trustline is missing. Results are cached per (account,
+   * asset) so the per-payment overhead is one RPC call amortized to zero after
+   * the first. A contract payer (`C...`) has no Horizon trustline, so its
+   * asset SAC `balance(payer)` is simulated instead.
    */
   private async _checkTrustline(
     manifest: RouteDockManifest,
     targetAsset: string = manifest.asset,
     targetIssuer?: string,
+    assetContract?: string,
+    requiredStroops?: bigint,
   ): Promise<void> {
+    const payer = this.payerAddress
+    if (StrKey.isValidContract(payer)) {
+      // Contracts hold assets as SAC balances and have no Horizon trustlines.
+      // Simulate the SAC's balance(payer) instead and refuse a vault that
+      // cannot cover the payment before anything is signed.
+      if (assetContract) {
+        try {
+          await this._checkContractBalance(payer, assetContract, targetAsset, requiredStroops ?? 0n)
+        } catch (err) {
+          if (err instanceof RouteDockInsufficientBalanceError) throw err
+          this.logger?.(
+            'warn',
+            `[RouteDock] Balance preflight: could not verify ${targetAsset} balance for vault ${payer} — continuing`,
+          )
+        }
+      }
+      return
+    }
+
     const builtInIssuer = getAssetIssuer(targetAsset, this.network)
     const customIssuer =
       builtInIssuer || targetAsset === 'XLM'
@@ -436,14 +483,14 @@ export class RouteDockClient {
         : (targetIssuer ?? (targetAsset === manifest.asset ? (manifest.asset_issuer ?? '') : ''))
     const expectedIssuer = builtInIssuer || customIssuer
     const cacheKey = customIssuer
-      ? `${this.network}:${this.keypair.publicKey()}:${targetAsset}:${customIssuer}`
-      : `${this.network}:${this.keypair.publicKey()}:${targetAsset}`
+      ? `${this.network}:${payer}:${targetAsset}:${customIssuer}`
+      : `${this.network}:${payer}:${targetAsset}`
     const cached = RouteDockClient._trustlineCache.get(cacheKey)
     if (cached && Date.now() < cached.expiresAt) return
 
     const server = new Horizon.Server(HORIZON_URLS[this.network])
     try {
-      const account = await server.loadAccount(this.keypair.publicKey())
+      const account = await server.loadAccount(payer)
       const balances = account.balances as unknown[]
       const hasTrustline = balances.some(
         (b) =>
@@ -456,7 +503,7 @@ export class RouteDockClient {
       )
       if (!hasTrustline) {
         const remediation = expectedIssuer
-          ? `Run: stellar tx new --source ${this.keypair.publicKey()} --network ${this.network} change-trust --asset ${targetAsset}:${expectedIssuer} --limit 100000`
+          ? `Run: stellar tx new --source ${payer} --network ${this.network} change-trust --asset ${targetAsset}:${expectedIssuer} --limit 100000`
           : `Establish a trustline for ${targetAsset} with the appropriate issuer on ${this.network}`
         throw new RouteDockTrustlineError(targetAsset, expectedIssuer || 'unknown', remediation)
       }
@@ -470,6 +517,59 @@ export class RouteDockClient {
         'warn',
         `[RouteDock] Trustline preflight: could not verify trustline for ${targetAsset} — continuing`,
       )
+    }
+  }
+
+  /**
+   * Read a contract payer's balance from the asset's SAC by simulating
+   * `balance(payer)` against Soroban RPC. Read-only and fee-free: nothing is
+   * signed or submitted. Throws RouteDockInsufficientBalanceError when the
+   * simulated balance is below `requiredStroops`.
+   */
+  private async _checkContractBalance(
+    payer: string,
+    assetContract: string,
+    assetCode: string,
+    requiredStroops: bigint,
+  ): Promise<void> {
+    const {
+      Account,
+      BASE_FEE,
+      Contract,
+      Networks,
+      TransactionBuilder,
+      nativeToScVal,
+      scValToNative,
+      rpc: rpcMod,
+    } = await import('@stellar/stellar-sdk')
+    const rpcUrl = this.network === 'mainnet'
+      ? 'https://soroban.stellar.org'
+      : 'https://soroban-testnet.stellar.org'
+    const passphrase = this.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET
+    const server = new rpcMod.Server(rpcUrl)
+    // Read-only simulation needs no funded source account; match stellar-sdk's
+    // own `balance(payer)` read call with its null account and sequence 0 so a
+    // vault check works even before the fee payer is funded.
+    const source = new Account('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', '0')
+    const asset = new Contract(assetContract)
+    const tx = new TransactionBuilder(source, { fee: BASE_FEE, networkPassphrase: passphrase })
+      .addOperation(asset.call('balance', nativeToScVal(payer, { type: 'address' })))
+      .setTimeout(30)
+      .build()
+    const simResult = await server.simulateTransaction(tx)
+    if (rpcMod.Api.isSimulationError(simResult)) {
+      throw new Error(
+        `balance simulation failed: ${(simResult as { error?: string }).error ?? 'unknown error'}`,
+      )
+    }
+    const retval = (simResult as { result?: { retval?: unknown } }).result?.retval
+    if (retval === undefined) {
+      throw new Error('balance simulation returned no value')
+    }
+    const nativeBalance = scValToNative(retval as Parameters<typeof scValToNative>[0])
+    const balance = typeof nativeBalance === 'bigint' ? nativeBalance : BigInt(String(nativeBalance))
+    if (balance < requiredStroops) {
+      throw new RouteDockInsufficientBalanceError(payer, assetCode, balance, requiredStroops)
     }
   }
 
@@ -530,7 +630,13 @@ export class RouteDockClient {
       }
     }
 
-    await this._checkTrustline(manifest, selectedAsset, this._resolveAssetIssuer(manifest, selected))
+    await this._checkTrustline(
+      manifest,
+      selectedAsset,
+      this._resolveAssetIssuer(manifest, selected),
+      selected.asset_contract,
+      usdcToStroops(amount),
+    )
 
     // Reserve before dispatching so no path can spend outside the cap.
     const reserveId = await this._checkAndReserveSpend(amount, baseUrl, selectedAsset)
@@ -875,11 +981,12 @@ export class RouteDockClient {
   }
 
   /**
-   * Accumulator scope for this client: the cap bounds one wallet's spend on one
-   * network in one asset, so those three identify the record in a shared store.
+   * Accumulator scope for this client: the cap bounds one paying account's
+   * spend on one network in one asset, so those three identify the record in a
+   * shared store.
    */
   private _spendScope(spendCap: SpendCap): SpendScope {
-    return spendScopeKey(this.network, this.keypair.publicKey(), spendCap.asset)
+    return spendScopeKey(this.network, this.payerAddress, spendCap.asset)
   }
 
   /**
