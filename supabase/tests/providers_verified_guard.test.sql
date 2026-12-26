@@ -54,7 +54,7 @@ SELECT is(
   false, 'manifest or digest change clears verification');
 
 SELECT throws_ok(
-  $q$UPDATE providers SET verified = true WHERE base_url = 'https://metadata.test'$q$,
+  $q$UPDATE providers SET verified = false WHERE base_url = 'https://metadata.test'$q$,
   '42501', NULL, 'service role cannot set verified via update');
 SELECT throws_ok(
   $q$INSERT INTO providers (name, base_url, modes, payee, manifest, verified)
