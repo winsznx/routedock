@@ -224,6 +224,13 @@ export interface PaymentResult {
   mode: PaymentMode
   /** Amount paid in the payment asset (decimal string) */
   amount: string
+  /**
+   * Whether this call was a real payment. Both `X402Client` and
+   * `MppChargeClient` set it: `true` after a signed payment, `false` when a 2xx
+   * answered without a payment challenge (a free path). `RouteDockClient`
+   * releases the spend reservation only when this is `false`.
+   */
+  paid?: boolean
   /** Unix timestamp (ms) when the payment completed */
   timestamp: number
 }
@@ -550,7 +557,7 @@ export interface SessionState {
   /** Monotonically increasing cumulative amount — stored as string to preserve precision */
   cumulative_amount: string
   last_signature: string
-  status: 'open' | 'closing' | 'closed' | 'failed'
+  status: 'open' | 'closing' | 'closed' | 'failed' | 'refunded'
   opened_at: string
   updated_at: string
   settlement_tx_hash: string | null
@@ -561,6 +568,7 @@ export {
   RouteDockError,
   RouteDockManifestError,
   RouteDockTrustlineError,
+  RouteDockInsufficientBalanceError,
   RouteDockNoSupportedModeError,
   RouteDockClientVersionError,
   RouteDockFacilitatorError,

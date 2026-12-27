@@ -1,5 +1,25 @@
 # @routedock/mcp-server
 
+## 0.4.1
+
+### Patch Changes
+
+- [#847](https://github.com/winsznx/routedock/pull/847) [`fdc109a`](https://github.com/winsznx/routedock/commit/fdc109a3ba487211e7621d28d5c6c5080208b377) Thanks [@steve-gitcode](https://github.com/steve-gitcode)! - Add AgentVault custody to the MCP server and typed vault policy failures:
+
+  - Map every AgentVault refusal code (`payee`, `lifetime`, `invalid amount`, `unauthorized function`, `storage migration`) to a stable `vault_*` reason in `RouteDockPolicyRejectError`, and clamp `AgentVaultStellarScheme` `maxTimeoutSeconds` to 300 seconds.
+  - Add the read-only `RouteDockClient.custodyMode` getter.
+  - Configure `ROUTEDOCK_VAULT_CONTRACT` and `ROUTEDOCK_AGENT_SECRET` together in the MCP server so `pay_for_data` pays from the vault; the wallet only pays fees. Vault policy rejections return a "vault refused" tool error that says not to retry, and `open_session` / `stream_session` return a tool error in vault custody.
+
+- [#839](https://github.com/winsznx/routedock/pull/839) [`d6196eb`](https://github.com/winsznx/routedock/commit/d6196eb5e014e51e3c9d45974c31826e689d7a9e) Thanks [@Olalolo22](https://github.com/Olalolo22)! - Prevent silent fallback to unbound payments when the provider registry errors, times out, or exceeds 100 verified rows:
+
+  - Add `ProviderRegistry.findByOrigin()` returning `{ status: 'listed', record } | { status: 'unlisted' } | { status: 'unavailable', reason }` backed by a targeted Supabase origin query and `OnChainRegistry.listProvidersWithStatus()`, plus `ProviderRegistry.getHealth()`.
+  - Update MCP `pay_for_data` and `open_session` to cache only definitive (`listed`/`unlisted`) lookups, fail closed when the registry is `unavailable` (with an explicit `ROUTEDOCK_REGISTRY_FAIL_OPEN=true` opt-in), and surface `registry` health in `list_providers` and `get_spend_status`.
+
+- [#845](https://github.com/winsznx/routedock/pull/845) [`a47e971`](https://github.com/winsznx/routedock/commit/a47e97128ba41ca29d9cd3160c8adfcbd5b368e8) Thanks [@steve-gitcode](https://github.com/steve-gitcode)! - Read `open_session`'s manifest through the SDK's verified `fetchManifest` with the registered payee bound and compare `initial_deposit` against `min_deposit` in exact stroops. A manifest signed by another key, an unavailable manifest, or a malformed `min_deposit` is rejected with a tool error before endpoint resolution. A `min_deposit` of `0` means no minimum.
+
+- Updated dependencies [[`fdc109a`](https://github.com/winsznx/routedock/commit/fdc109a3ba487211e7621d28d5c6c5080208b377), [`2a71ea3`](https://github.com/winsznx/routedock/commit/2a71ea37b76452d66e1c71c4ce52909deac829c2), [`461b155`](https://github.com/winsznx/routedock/commit/461b1551cfeceb173bd6aa4f685ea6144cb89c02), [`15df23a`](https://github.com/winsznx/routedock/commit/15df23a5c84c0c84d6c42551fccb5dd4771ecd42), [`98ff742`](https://github.com/winsznx/routedock/commit/98ff742d8325a0710733fecc13106c71d6776fd7), [`bc83195`](https://github.com/winsznx/routedock/commit/bc83195cdd3415e31c863d481c281ee5b045e397), [`7077926`](https://github.com/winsznx/routedock/commit/70779260d7f846963abacdbd2cee13af1c7b4cd2), [`d6196eb`](https://github.com/winsznx/routedock/commit/d6196eb5e014e51e3c9d45974c31826e689d7a9e), [`837f31d`](https://github.com/winsznx/routedock/commit/837f31d231f859ea6928f5dfb9c2b66c5e5bb888), [`865a0fc`](https://github.com/winsznx/routedock/commit/865a0fc9fd4949855a0bc60d595af374c7f45846), [`43ad680`](https://github.com/winsznx/routedock/commit/43ad6808d5af166ffb6a1da14679289d9c098462), [`e6ce60e`](https://github.com/winsznx/routedock/commit/e6ce60edf6417c63c3cdf0fccd835e28087959d9), [`4e59b0a`](https://github.com/winsznx/routedock/commit/4e59b0ae89d7227eb54d188bbe331430428b28db), [`313ae9b`](https://github.com/winsznx/routedock/commit/313ae9b79fd5949371c1ff4f3b151f198975b19b)]:
+  - @routedock/routedock@0.7.1
+
 ## 0.4.0
 
 ### Minor Changes

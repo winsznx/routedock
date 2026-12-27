@@ -178,7 +178,12 @@ const VAULT_POLICY_REASONS: Readonly<Record<number, string>> = {
   3: 'vault_session_expired',
   4: 'vault_daily_cap_exceeded',
   5: 'vault_payee_not_allowed',
+  6: 'vault_payee_cap_exceeded',
+  7: 'vault_lifetime_cap_exceeded',
   9: 'vault_frozen',
+  10: 'vault_invalid_amount',
+  11: 'vault_unauthorized_function',
+  18: 'vault_storage_migration_required',
 }
 
 /** A simulated `__check_auth` failure the vault reports as a policy rejection. */
