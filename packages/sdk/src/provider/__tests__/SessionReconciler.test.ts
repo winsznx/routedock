@@ -24,7 +24,6 @@ type QueryResult = { data: SessionRow[]; error: null }
 type SelectQuery = {
   eq: (field: string, value: unknown) => SelectQuery
   is: (field: string, value: unknown) => SelectQuery
-  lt: (field: string, value: unknown) => SelectQuery
   not: (field: string, operator: string, value: unknown) => SelectQuery
   order: (field: string, options: { ascending: boolean }) => SelectQuery
   limit: (limit: number) => Promise<QueryResult>
@@ -65,15 +64,6 @@ function makeSupabaseMock(rows: SessionRow[]) {
               record('not', field, operator, value)
               if (operator !== 'is') throw new Error(`unsupported operator: ${operator}`)
               filters.push((row) => (row[field] ?? null) !== value)
-              return query
-            },
-            lt: (field, value) => {
-              record('lt', field, value)
-              const cutoff = Date.parse(String(value))
-              filters.push((row) => {
-                const rowTime = Date.parse(String(row[field] ?? ''))
-                return Number.isFinite(rowTime) && rowTime < cutoff
-              })
               return query
             },
             order: (field, options) => {
@@ -487,7 +477,7 @@ test('reconcileAbandonedSessions leaves an already-closed row closing when the o
 test('reconcileAbandonedSessions filters closing rows by updated_at before minIdleMs', async () => {
   const payeeKeypair = Keypair.random()
   const fresh = new Date().toISOString()
-  const { supabase, calls } = makeSupabaseMock([
+  const { supabase } = makeSupabaseMock([
     closingSession(payeeKeypair, { updated_at: fresh }),
     closingSession(payeeKeypair, {
       channel_id: 'CSTALE',
@@ -513,8 +503,6 @@ test('reconcileAbandonedSessions filters closing rows by updated_at before minId
   assert.deepEqual(closedChannels, ['CSTALE'])
   assert.equal(stats.orphanedCount, 1)
   assert.equal(stats.recoveredCount, 1)
-
-  assert.equal(calls.filter((call) => call.method === 'lt').length, 0)
 })
 
 test('reconcileAbandonedSessions retries a row it already attempted even when it just bumped updated_at', async () => {

@@ -184,24 +184,28 @@ describe('provider-b sessionWrites', () => {
       status: 'closing',
       cumulative_amount: '0.0003000',
       settlement_tx_hash: null,
+      reconcile_attempts: 2,
     }
     const closedRow: Row = {
       channel_id: 'CCLOSEDROW',
       status: 'closed',
       cumulative_amount: '0.1000000',
       settlement_tx_hash: 'closed-hash',
+      reconcile_attempts: 1,
     }
     const failedRow: Row = {
       channel_id: 'CFAILEDROW',
       status: 'failed',
       cumulative_amount: '0.2000000',
       settlement_tx_hash: null,
+      reconcile_attempts: 5,
     }
     const refundedRow: Row = {
       channel_id: 'CREFUNDEDROW',
       status: 'refunded',
       cumulative_amount: '0.3000000',
       settlement_tx_hash: null,
+      reconcile_attempts: 3,
     }
     const { client, rows, updates } = makeSupabaseMock([closingRow, closedRow, failedRow, refundedRow])
     const writers = createSessionWriters(client, CONFIG)
@@ -224,10 +228,14 @@ describe('provider-b sessionWrites', () => {
     })
 
     assert.equal(rows[0]!['status'], 'open')
+    assert.equal(rows[0]!['reconcile_attempts'], 0)
     assert.equal(rows[1]!['status'], 'closed')
     assert.equal(rows[1]!['settlement_tx_hash'], 'closed-hash')
+    assert.equal(rows[1]!['reconcile_attempts'], 1)
     assert.equal(rows[2]!['status'], 'failed')
+    assert.equal(rows[2]!['reconcile_attempts'], 5)
     assert.equal(rows[3]!['status'], 'refunded')
+    assert.equal(rows[3]!['reconcile_attempts'], 3)
     assert.equal(errors.length, 0)
     assert.ok(logs.some((message) => message.includes('session resumed (was idle-timeout, 3 vouchers)')))
 

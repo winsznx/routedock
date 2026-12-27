@@ -20,6 +20,7 @@ import express from 'express'
 import type { Request, Response as ExpressResponse } from 'express'
 import Fastify from 'fastify'
 import { Keypair } from '@stellar/stellar-sdk'
+import type { SupabaseClient } from '@supabase/supabase-js'
 import { Credential, Challenge } from 'mppx'
 import type { Method } from 'mppx'
 import type { RouteDockManifest } from '../../types.js'
@@ -131,6 +132,7 @@ function buildVoucherHeader(payload: { amount: string; signature: string }): str
 
 const { routedock } = await import('../routedockMiddleware.js')
 const { routedockFastify } = await import('../fastify.js')
+const { reconcileAbandonedSessions } = await import('../SessionReconciler.js')
 
 const manifest: RouteDockManifest = {
   routedock: '1.0',
@@ -163,6 +165,7 @@ interface Signals {
 }
 
 interface ExtraHooks {
+  onOrphaned?: (channelId: string, info: Orphan) => Promise<void>
   onSessionResumed?: (channelId: string, info: Resumed) => Promise<void>
   onCallbackError?: (error: unknown, callback: string) => void
   /** Defaults to DEFAULT_IDLE_TIMEOUT_MS; the idle-timeout test shortens it. */
@@ -181,8 +184,9 @@ const providerOpts = (signals: Signals, extra: ExtraHooks = {}) =>
     modes: ['mpp-session'],
     pricing: { 'mpp-session': { rate: '0.0001', channelFactory: CHANNEL_CONTRACT } },
     idleTimeoutMs: extra.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
-    onOrphaned: async (_channelId: string, info: Orphan) => {
+    onOrphaned: async (channelId: string, info: Orphan) => {
       signals.orphans.push(info)
+      await extra.onOrphaned?.(channelId, info)
     },
     onSessionResumed: async (channelId: string, info: Resumed) => {
       signals.resumes.push({ ...info, channelId })
@@ -397,6 +401,110 @@ for (const [name, make] of [['Express', makeExpress], ['Fastify', makeFastify]] 
         assert.equal(h.callbackErrors.length, 1)
         assert.equal(h.callbackErrors[0]?.callback, 'onSessionResumed')
         assert.equal(h.resumes.length, 1)
+      } finally {
+        await h.close()
+      }
+    })
+
+    it('voucher -> idle flag -> voucher -> reconcileAbandonedSessions never calls channelClose', async () => {
+      const rows: Array<Record<string, unknown>> = [
+        {
+          channel_id: CHANNEL_CONTRACT,
+          channel_contract: CHANNEL_CONTRACT,
+          cumulative_amount: '0.0001000',
+          last_signature: 'ab'.repeat(64),
+          settlement_tx_hash: null,
+          network: 'testnet',
+          payee: payeeKeypair.publicKey(),
+          status: 'open',
+          reconcile_attempts: 1,
+          updated_at: new Date(Date.now() - 60 * 60_000).toISOString(),
+        },
+      ]
+
+      const supabase = {
+        from: (table: string) => {
+          if (table !== 'sessions') throw new Error(`unexpected table: ${table}`)
+          return {
+            select: () => {
+              const filters: Array<(row: Record<string, unknown>) => boolean> = []
+              const query = {
+                eq: (field: string, value: unknown) => {
+                  filters.push((row) => row[field] === value)
+                  return query
+                },
+                is: (field: string, value: unknown) => {
+                  filters.push((row) => (row[field] ?? null) === value)
+                  return query
+                },
+                not: (field: string, _op: string, value: unknown) => {
+                  filters.push((row) => (row[field] ?? null) !== value)
+                  return query
+                },
+                order: () => query,
+                limit: (cap: number) =>
+                  Promise.resolve({
+                    data: rows.filter((row) => filters.every((f) => f(row))).slice(0, cap),
+                    error: null,
+                  }),
+              }
+              return query
+            },
+          }
+        },
+      } as unknown as SupabaseClient
+
+      const h = await make({
+        idleTimeoutMs: SHORT_IDLE_TIMEOUT_MS,
+        onOrphaned: async (channelId) => {
+          const row = rows.find((r) => r.channel_id === channelId)
+          if (row && row.status === 'open') {
+            row.status = 'closing'
+            row.updated_at = new Date().toISOString()
+          }
+        },
+        onSessionResumed: async (channelId) => {
+          const row = rows.find((r) => r.channel_id === channelId)
+          if (row && row.status === 'closing') {
+            row.status = 'open'
+            row.reconcile_attempts = 0
+            row.updated_at = new Date().toISOString()
+          }
+        },
+      })
+      try {
+        // 1. Voucher opens the session, then idle timer flags it closing.
+        await h.openAndGoIdle()
+        assert.equal(h.orphans.length, 1)
+        assert.equal(rows[0]!.status, 'closing')
+
+        // 2. A second voucher resumes the session and returns the row to open.
+        // Don't call voucher()'s 120ms settle() here because SHORT_IDLE_TIMEOUT_MS is 60ms.
+        const resumeRes = await fetch(`${h.url}/price`, {
+          headers: { authorization: buildVoucherHeader({ amount: '2000', signature: 'cd'.repeat(64) }) },
+        })
+        assert.equal(resumeRes.status, 200)
+        await resumeRes.text()
+        assert.equal(h.resumes.length, 1)
+        assert.equal(rows[0]!.status, 'open')
+        assert.equal(rows[0]!.reconcile_attempts, 0)
+
+        // 3. Reconciler runs over the same sessions table — channelClose must never fire.
+        let closeCalls = 0
+        const stats = await reconcileAbandonedSessions({
+          supabase,
+          network: 'testnet',
+          payeeSecretKey: payeeKeypair.secret(),
+          minIdleMs: 30 * 60_000,
+          channelClose: async () => {
+            closeCalls++
+            return 'unexpected-close-tx'
+          },
+        })
+
+        assert.equal(closeCalls, 0)
+        assert.equal(stats.orphanedCount, 0)
+        assert.equal(rows[0]!.status, 'open')
       } finally {
         await h.close()
       }

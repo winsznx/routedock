@@ -157,4 +157,68 @@ describe('routedockHono — orphan recovery on failed channel close', () => {
     ])
     assert.equal(orphanInfo?.reason, 'idle-timeout')
   })
+
+  it('fires onSessionResumed exactly once when a flagged session verifies another voucher (#811)', async () => {
+    let resolveOrphaned!: () => void
+    const orphaned = new Promise<void>((resolve) => {
+      resolveOrphaned = resolve
+    })
+    const resumed: Array<{
+      channelId: string
+      cumulativeAmount: string
+      lastSignature: string
+      voucherCount: number
+      reason: string
+    }> = []
+
+    const app = new Hono()
+    app.use(
+      '*',
+      routedockHono({
+        asset: 'USDC',
+        assetContract: ASSET_CONTRACT,
+        payee: payeeKeypair.publicKey(),
+        network: 'testnet',
+        payeeSecretKey: payeeKeypair.secret(),
+        commitmentPublicKey: commitKeypair.publicKey(),
+        manifest,
+        modes: ['mpp-session'],
+        pricing: { 'mpp-session': { rate: '0.0001', channelFactory: CHANNEL_CONTRACT } },
+        idleTimeoutMs: 50,
+        onOrphaned: async () => {
+          resolveOrphaned()
+        },
+        onSessionResumed: async (channelId, info) => {
+          resumed.push({ channelId, ...info })
+        },
+      }),
+    )
+
+    assert.ok(capturedCommit, 'onVerifiedCredential mock should have captured commit')
+    const commit = capturedCommit!
+
+    await commit({ payload: { amount: '1000', signature: 'aa'.repeat(64) } })
+    assert.equal(resumed.length, 0)
+
+    await Promise.race([
+      orphaned,
+      sleep(2000).then(() => {
+        assert.fail('onOrphaned never fired after idleTimeoutMs')
+      }),
+    ])
+
+    await commit({ payload: { amount: '2000', signature: 'bb'.repeat(64) } })
+    assert.equal(resumed.length, 1)
+    assert.deepEqual(resumed[0], {
+      channelId: CHANNEL_CONTRACT,
+      cumulativeAmount: '0.0002000',
+      lastSignature: 'bb'.repeat(64),
+      voucherCount: 2,
+      reason: 'idle-timeout',
+    })
+
+    // A subsequent voucher must not re-fire onSessionResumed.
+    await commit({ payload: { amount: '3000', signature: 'cc'.repeat(64) } })
+    assert.equal(resumed.length, 1)
+  })
 })

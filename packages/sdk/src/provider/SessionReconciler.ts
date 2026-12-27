@@ -164,19 +164,6 @@ export async function reconcileAbandonedSessions(
           last_signature,
         } = session
 
-        // Belt and braces with the query filter: a row that moved since the
-        // select (another worker's voucher write, or a resumed session) is
-        // live, not abandoned.
-        const lastUpdatedMs = Date.parse(String(session.updated_at ?? ''))
-        if (
-          (session.reconcile_attempts ?? 0) === 0 &&
-          Number.isFinite(lastUpdatedMs) &&
-          lastUpdatedMs > idleCutoffMs
-        ) {
-          stats.skippedCount++
-          continue
-        }
-
         // Validate required fields
         if (!channelId || !cumulative_amount || !last_signature) {
           stats.skippedCount++

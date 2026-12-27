@@ -124,15 +124,16 @@ export function createSessionWriters(
     onSessionResumed: async (channelId, info) => {
       if (!supabase) return
 
-      // Status-only UPDATE: `001_init.sql` raises from its column-specific
-      // `BEFORE UPDATE OF cumulative_amount` trigger when that column is in the
-      // SET list, so the resumed flag must never carry an amount with it. The
-      // `status` guard is what keeps a row that already reached `closed` or
-      // `failed` (or was refunded) untouched — only `closing` goes back to
-      // `open`.
+      // Status-only UPDATE (plus resetting retry bookkeeping): `001_init.sql`
+      // raises from its column-specific `BEFORE UPDATE OF cumulative_amount`
+      // trigger when that column is in the SET list, so the resumed flag must
+      // never carry an amount with it. The `status` guard keeps a row that
+      // already reached `closed` or `failed` (or was refunded) untouched — only
+      // `closing` goes back to `open`. Resetting `reconcile_attempts` ensures
+      // a resumed session gets the full idle window again if later re-flagged.
       const { error } = await supabase
         .from('sessions')
-        .update({ status: 'open' })
+        .update({ status: 'open', reconcile_attempts: 0 })
         .eq('channel_id', channelId)
         .eq('status', 'closing')
       if (error) {
