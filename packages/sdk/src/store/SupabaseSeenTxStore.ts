@@ -17,7 +17,8 @@ import { RouteDockNetworkError } from '../errors.js'
  *
  * Requires the `settlements` table from migration `003_settlement_idempotency`
  * and the `claim_settlement_replay` function from migration
- * `006_settlement_replay_limit`:
+ * `006_settlement_replay_limit`, and the `begin_settlement_claim` /
+ * `release_settlement_claim` functions from migration `012_settlement_in_flight`:
  *
  * ```sql
  * CREATE TABLE settlements (
@@ -47,6 +48,7 @@ export class SupabaseSeenTxStore implements SeenTxStore {
       .from('settlements')
       .select('tx_hash, headers, created_at')
       .eq('key', key)
+      .eq('status', 'settled')
       .maybeSingle()
 
     if (error) {
@@ -69,6 +71,10 @@ export class SupabaseSeenTxStore implements SeenTxStore {
         tx_hash: record.txHash,
         headers: record.headers ?? null,
         created_at: new Date(record.createdAt ?? Date.now()).toISOString(),
+        // Explicitly mark as settled so an in-flight pending row is promoted
+        // to a completed record (migration 010 adds status; upsert must set
+        // it here so a pending claim is not left in its in-flight state).
+        status: 'settled',
       },
       { onConflict: 'key' },
     )
@@ -94,5 +100,39 @@ export class SupabaseSeenTxStore implements SeenTxStore {
     }
     if (data == null) return Number.POSITIVE_INFINITY
     return data as number
+  }
+
+  /**
+   * Atomically mark `key` as in-flight via the `begin_settlement_claim`
+   * Postgres function (migration 012). Returns `true` when this caller owns
+   * the claim, `false` when another caller holds a live claim or when a
+   * completed record already exists. Expired claims are taken over so a
+   * crashed process never permanently blocks a payment.
+   */
+  async begin(key: string, ttlMs: number): Promise<boolean> {
+    const { data, error } = await this.supabase.rpc('begin_settlement_claim', {
+      p_key: key,
+      p_ttl_ms: ttlMs,
+    })
+
+    if (error) {
+      throw new RouteDockNetworkError(`SupabaseSeenTxStore.begin failed: ${error.message}`)
+    }
+    return data === true
+  }
+
+  /**
+   * Drop a pending in-flight claim via the `release_settlement_claim`
+   * Postgres function (migration 012). No-op when the key has already been
+   * completed or does not exist.
+   */
+  async release(key: string): Promise<void> {
+    const { error } = await this.supabase.rpc('release_settlement_claim', {
+      p_key: key,
+    })
+
+    if (error) {
+      throw new RouteDockNetworkError(`SupabaseSeenTxStore.release failed: ${error.message}`)
+    }
   }
 }

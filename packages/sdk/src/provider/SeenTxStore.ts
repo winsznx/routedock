@@ -21,6 +21,26 @@ import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
  * keeps compiling. See {@link checkSettlementReplay} for how a store that
  * supplies neither bounds a replay.
  *
+ * ### In-flight deduplication (issue #832)
+ *
+ * The original store only tracks *completed* settlements. A retry that arrives
+ * while the first request is still waiting on the ledger misses the cache,
+ * settles again, and returns 402 — even though the payment succeeded.
+ *
+ * The optional `begin` / `release` pair adds an in-flight claim layer on top
+ * of the completed-settlement layer:
+ *
+ * - `begin(key, ttlMs)` atomically marks the key as "being settled". It
+ *   returns `true` if this caller owns the claim and `false` if another caller
+ *   already holds it (or if a completed record already exists).
+ * - `release(key)` drops a claim that was never completed so a corrected retry
+ *   isn't blocked forever and a crashed process can't strand a payment.
+ *
+ * Both are optional so stores written before this feature still compile. When
+ * they are absent, `runWithSettlementClaim` falls back to the existing
+ * check-then-settle order and in-flight retries may still receive 402 (the old
+ * behaviour). Implement both to get the new guarantee.
+ *
  * The default {@link InMemorySeenTxStore} is per-handler and per-process. For
  * multi-instance deployments, supply a shared implementation backed by Redis,
  * Supabase, etc.
@@ -69,6 +89,34 @@ export interface SeenTxStore {
    * {@link SettlementRecord.createdAt}.
    */
   claimReplay?(key: string): Promise<number> | number
+
+  /**
+   * Atomically mark `key` as in-flight (being settled right now).
+   *
+   * Returns `true` when this caller owns the claim — it must settle and then
+   * either call `set` to record the outcome or `release` to drop the claim.
+   * Returns `false` when another caller already holds the claim **or** when a
+   * completed settlement record already exists for this key (the caller should
+   * re-read with `get` and replay).
+   *
+   * `ttlMs` is the maximum time the claim is considered live. After it
+   * expires, any caller may take over — this ensures a crashed process never
+   * permanently blocks a key.
+   *
+   * Optional for backwards compatibility. When absent,
+   * `runWithSettlementClaim` falls back to the check-then-settle order and
+   * in-flight retries may still receive 402 (the behaviour before #832).
+   */
+  begin?(key: string, ttlMs: number): Promise<boolean> | boolean
+
+  /**
+   * Drop an in-flight claim for `key` without recording a completed settlement.
+   * Call this when settlement fails so a corrected retry isn't permanently
+   * blocked. Must be a no-op when no live claim exists.
+   *
+   * Optional for backwards compatibility; pair with `begin`.
+   */
+  release?(key: string): Promise<void> | void
 }
 
 export interface InMemorySeenTxStoreOptions {
@@ -95,11 +143,106 @@ export const SETTLEMENT_REPLAY_WINDOW_MS = 60_000
  */
 export const MAX_SETTLEMENT_REPLAYS = 1
 
+/**
+ * Maximum time an in-flight claim lives before it can be taken over by
+ * another caller. Settlement (verify + on-chain confirm) typically completes
+ * within a few seconds; 30 s is generous while still being much shorter than
+ * the payment's own 60-second `maxTimeoutSeconds` window.
+ */
+export const IN_FLIGHT_CLAIM_TTL_MS = 30_000
+
+/**
+ * How long a concurrent request waits for the owner of an in-flight claim to
+ * finish before giving up with 503. Chosen to be shorter than
+ * {@link IN_FLIGHT_CLAIM_TTL_MS} so a waiting request never blocks past the
+ * point where the claim has already expired.
+ */
+export const IN_FLIGHT_WAIT_LIMIT_MS = 20_000
+
+/** Poll interval used while waiting for an in-flight settlement to finish. */
+export const IN_FLIGHT_POLL_INTERVAL_MS = 50
+
 /** Outcome of checking whether an idempotency key may replay a settlement. */
 export type SettlementReplayCheck =
   | { kind: 'miss' }
   | { kind: 'replay'; record: SettlementRecord }
   | { kind: 'spent' }
+
+/**
+ * Result returned by {@link runWithSettlementClaim} to the handler.
+ *
+ * - `owned`  — this caller holds the in-flight claim and must settle.
+ * - `replay` — a completed settlement already exists; re-apply its headers.
+ * - `spent`  — settlement exists but is outside the replay window or count.
+ * - `waiting`— another caller is settling; the handler should respond 503 with
+ *              `Retry-After` so the client resends the same signed header.
+ * - `fallback`— the store has no `begin` method; fall through to the original
+ *              check-then-settle path (pre-#832 behaviour).
+ */
+export type SettlementClaimResult =
+  | { kind: 'owned' }
+  | { kind: 'replay'; record: SettlementRecord }
+  | { kind: 'spent' }
+  | { kind: 'waiting' }
+  | { kind: 'fallback' }
+
+/**
+ * Acquire an in-flight claim for `key` or determine what to do instead.
+ *
+ * When the store implements `begin`/`release`:
+ * 1. Check for a completed settlement first (re-use {@link checkSettlementReplay}).
+ * 2. Try to atomically claim the key as in-flight.
+ * 3. If the claim is taken, poll until the owner finishes (up to
+ *    {@link IN_FLIGHT_WAIT_LIMIT_MS}) and then replay or return `waiting`.
+ *
+ * When the store does not implement `begin`, returns `{ kind: 'fallback' }` so
+ * the handler degrades to the original check-then-settle sequence.
+ */
+export async function runWithSettlementClaim(
+  store: SeenTxStore,
+  key: string,
+  opts: {
+    ttlMs?: number
+    waitLimitMs?: number
+    pollIntervalMs?: number
+    now?: () => number
+  } = {},
+): Promise<SettlementClaimResult> {
+  const {
+    ttlMs = IN_FLIGHT_CLAIM_TTL_MS,
+    waitLimitMs = IN_FLIGHT_WAIT_LIMIT_MS,
+    pollIntervalMs = IN_FLIGHT_POLL_INTERVAL_MS,
+    now = Date.now,
+  } = opts
+
+  // Fast path: a completed settlement exists — replay or reject it.
+  const existing = await checkSettlementReplay(store, key, now())
+  if (existing.kind !== 'miss') return existing
+
+  // Store does not support in-flight claims — degrade gracefully.
+  if (!store.begin) return { kind: 'fallback' }
+
+  const owned = await store.begin(key, ttlMs)
+  if (owned) return { kind: 'owned' }
+
+  // Another caller owns the claim. Poll until it finishes or we time out.
+  const deadline = now() + waitLimitMs
+  while (now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, pollIntervalMs))
+    // First check for a completed record — the owner may have finished.
+    const check = await checkSettlementReplay(store, key, now())
+    if (check.kind !== 'miss') return check
+    // The completed record isn't there yet, but the claim may have been
+    // released (settlement failed). Try to acquire the claim ourselves.
+    if (store.begin) {
+      const retaken = await store.begin(key, ttlMs)
+      if (retaken) return { kind: 'owned' }
+    }
+  }
+
+  // Timed out waiting — tell the client to retry with the same header.
+  return { kind: 'waiting' }
+}
 
 /**
  * Record a settlement so a retry of the same payment is deduped.
@@ -126,6 +269,32 @@ export async function recordSettlement(
     ctx.logger('error', `${ctx.label} seenTxStore.set failed after settlement`, { error: err })
     try {
       ctx.onCallbackError?.(err, 'seenTxStore.set')
+    } catch (cbErr) {
+      ctx.logger('error', `${ctx.label} onCallbackError threw`, { error: cbErr })
+    }
+  }
+}
+
+/**
+ * Release an in-flight claim after a failed settlement so a corrected retry
+ * can proceed. Never throws — a release failure is logged and swallowed.
+ */
+export async function releaseSettlementClaim(
+  store: SeenTxStore,
+  key: string,
+  ctx: {
+    logger: RouteDockLogger
+    label: string
+    onCallbackError?: ((err: unknown, cb: string) => void) | undefined
+  },
+): Promise<void> {
+  if (!store.release) return
+  try {
+    await store.release(key)
+  } catch (err) {
+    ctx.logger('error', `${ctx.label} seenTxStore.release failed`, { error: err })
+    try {
+      ctx.onCallbackError?.(err, 'seenTxStore.release')
     } catch (cbErr) {
       ctx.logger('error', `${ctx.label} onCallbackError threw`, { error: cbErr })
     }
@@ -185,6 +354,8 @@ export class InMemorySeenTxStore implements SeenTxStore {
   private readonly map = new Map<string, SettlementRecord>()
   private readonly replayCounts = new Map<string, number>()
   private readonly order: string[] = []
+  /** Keys currently being settled, with the epoch-ms expiry of their claim. */
+  private readonly inFlight = new Map<string, number>()
 
   constructor(maxEntriesOrOptions: number | InMemorySeenTxStoreOptions = 10_000) {
     const options =
@@ -233,6 +404,37 @@ export class InMemorySeenTxStore implements SeenTxStore {
     const next = (this.replayCounts.get(key) ?? 0) + 1
     this.replayCounts.set(key, next)
     return next
+  }
+
+  /**
+   * Atomically mark `key` as in-flight.
+   *
+   * Returns `true` when this caller now owns the claim. Returns `false` when:
+   * - a completed settlement already exists for the key, or
+   * - another caller holds a live (non-expired) claim.
+   *
+   * Expired claims are silently taken over so a crashed process never strands
+   * a payment.
+   */
+  begin(key: string, ttlMs: number): boolean {
+    // A completed record already exists — caller should re-read and replay.
+    if (this.map.has(key)) return false
+    const now = Date.now()
+    const expiry = this.inFlight.get(key)
+    if (expiry !== undefined && expiry > now) {
+      // A live claim is held by another caller.
+      return false
+    }
+    // No live claim (or expired): take it.
+    this.inFlight.set(key, now + ttlMs)
+    return true
+  }
+
+  /**
+   * Drop an in-flight claim for `key`. No-op when no live claim exists.
+   */
+  release(key: string): void {
+    this.inFlight.delete(key)
   }
 }
 

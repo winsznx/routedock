@@ -34,6 +34,8 @@ import {
   paymentIdempotencyKey,
   checkSettlementReplay,
   recordSettlement,
+  releaseSettlementClaim,
+  runWithSettlementClaim,
   type SeenTxStore,
 } from './SeenTxStore.js'
 import { resolveAssetContract } from '../internal/assetUtils.js'
@@ -207,6 +209,11 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
       // settlement response instead of settling (and billing) a second time.
       // The key is scoped to this route so a payment settled elsewhere can
       // never replay here, and replays are capped + time-bounded.
+      //
+      // runWithSettlementClaim also handles in-flight retries (#832): when
+      // the first settlement is still running, a concurrent retry waits for
+      // the result and replays it, rather than racing to settle again and
+      // receiving a 402.
       const idempotencyKey = await paymentIdempotencyKey(
         (name) => c.req.header(name),
         {
@@ -217,18 +224,38 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
         },
       )
       if (idempotencyKey) {
-        const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
-        if (replayCheck.kind === 'spent') {
+        const claim = await runWithSettlementClaim(seenTxStore, idempotencyKey)
+        if (claim.kind === 'spent') {
           return c.json({ error: 'Payment already used' }, 402)
         }
-        if (replayCheck.kind === 'replay') {
-          if (replayCheck.record.headers) {
-            for (const [k, val] of Object.entries(replayCheck.record.headers)) {
+        if (claim.kind === 'replay') {
+          if (claim.record.headers) {
+            for (const [k, val] of Object.entries(claim.record.headers)) {
               c.header(k, val)
             }
           }
           await next()
           return
+        }
+        if (claim.kind === 'waiting') {
+          c.header('Retry-After', '1')
+          return c.json({ error: 'Settlement in progress, retry with the same payment header' }, 503)
+        }
+        // 'owned' or 'fallback': fall through to settle.
+        if (claim.kind === 'fallback') {
+          const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
+          if (replayCheck.kind === 'spent') {
+            return c.json({ error: 'Payment already used' }, 402)
+          }
+          if (replayCheck.kind === 'replay') {
+            if (replayCheck.record.headers) {
+              for (const [k, val] of Object.entries(replayCheck.record.headers)) {
+                c.header(k, val)
+              }
+            }
+            await next()
+            return
+          }
         }
       }
 
@@ -253,6 +280,9 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
         const settleResult = await ozServer.settlePayment(payload, requirements)
         const outcome = readSettleResult(settleResult)
         if (!outcome.ok) {
+          if (idempotencyKey) {
+            await releaseSettlementClaim(seenTxStore, idempotencyKey, { logger, label: '[x402]', onCallbackError: opts.onCallbackError })
+          }
           return respondPaymentRequired('Payment settlement failed', outcome.reason)
         }
         txHash = outcome.txHash
@@ -268,6 +298,9 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
         if (!verifyResult.isValid) {
           // Same shape as a settlement failure: 402 + fresh requirements + reason,
           // so a protocol-following client can retry or report why it was refused.
+          if (idempotencyKey) {
+            await releaseSettlementClaim(seenTxStore, idempotencyKey, { logger, label: '[x402]', onCallbackError: opts.onCallbackError })
+          }
           return respondPaymentRequired(
             'Payment verification failed',
             (verifyResult as { invalidReason?: string }).invalidReason,
@@ -279,6 +312,9 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
         )
         const outcome = readSettleResult(settleResult)
         if (!outcome.ok) {
+          if (idempotencyKey) {
+            await releaseSettlementClaim(seenTxStore, idempotencyKey, { logger, label: '[x402]', onCallbackError: opts.onCallbackError })
+          }
           return respondPaymentRequired('Payment settlement failed', outcome.reason)
         }
         txHash = outcome.txHash
@@ -382,6 +418,8 @@ function createMppChargeHonoHandler(opts: RouteDockHonoOptions): MiddlewareHandl
       // Idempotency: a retry of an already-settled charge replays the cached
       // receipt headers instead of settling (and billing) a second time. The
       // key is scoped to this route and replays are capped + time-bounded.
+      //
+      // runWithSettlementClaim also handles in-flight retries (#832).
       const idempotencyKey = await paymentIdempotencyKey(
         (name) => c.req.header(name),
         {
@@ -392,16 +430,33 @@ function createMppChargeHonoHandler(opts: RouteDockHonoOptions): MiddlewareHandl
         },
       )
       if (idempotencyKey) {
-        const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
-        if (replayCheck.kind === 'spent') {
+        const claim = await runWithSettlementClaim(seenTxStore, idempotencyKey)
+        if (claim.kind === 'spent') {
           return c.json({ error: 'Payment already used' }, 402)
         }
-        if (replayCheck.kind === 'replay') {
-          for (const [k, val] of Object.entries(filterReplayHeaders(replayCheck.record.headers))) {
+        if (claim.kind === 'replay') {
+          for (const [k, val] of Object.entries(filterReplayHeaders(claim.record.headers))) {
             c.header(k, val)
           }
           await next()
           return
+        }
+        if (claim.kind === 'waiting') {
+          c.header('Retry-After', '1')
+          return c.json({ error: 'Settlement in progress, retry with the same payment header' }, 503)
+        }
+        if (claim.kind === 'fallback') {
+          const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
+          if (replayCheck.kind === 'spent') {
+            return c.json({ error: 'Payment already used' }, 402)
+          }
+          if (replayCheck.kind === 'replay') {
+            for (const [k, val] of Object.entries(filterReplayHeaders(replayCheck.record.headers))) {
+              c.header(k, val)
+            }
+            await next()
+            return
+          }
         }
       }
 
@@ -431,6 +486,9 @@ function createMppChargeHonoHandler(opts: RouteDockHonoOptions): MiddlewareHandl
         const challenge = result.challenge!
         const headers: Record<string, string> = {}
         challenge.headers.forEach((v: string, k: string) => { headers[k] = v })
+        if (idempotencyKey) {
+          await releaseSettlementClaim(seenTxStore, idempotencyKey, { logger, label: '[mpp-charge]', onCallbackError: opts.onCallbackError })
+        }
         return new Response(await challenge.text(), { status: 402, headers })
       }
 

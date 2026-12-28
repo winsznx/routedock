@@ -12,6 +12,8 @@ import {
   paymentIdempotencyKey,
   checkSettlementReplay,
   recordSettlement,
+  releaseSettlementClaim,
+  runWithSettlementClaim,
   type SeenTxStore,
 } from './SeenTxStore.js'
 import { resolveAssetContract } from '../internal/assetUtils.js'
@@ -113,6 +115,8 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
       // Idempotency: a retry of an already-settled charge replays the cached
       // receipt headers instead of settling (and billing) a second time. The
       // key is scoped to this route and replays are capped + time-bounded.
+      //
+      // runWithSettlementClaim also handles in-flight retries (#832).
       const idempotencyKey = await paymentIdempotencyKey(
         (name) => {
           const v = req.headers[name.toLowerCase()]
@@ -126,17 +130,36 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
         },
       )
       if (idempotencyKey) {
-        const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
-        if (replayCheck.kind === 'spent') {
+        const claim = await runWithSettlementClaim(seenTxStore, idempotencyKey)
+        if (claim.kind === 'spent') {
           res.status(402).json({ error: 'Payment already used' })
           return
         }
-        if (replayCheck.kind === 'replay') {
-          for (const [k, val] of Object.entries(filterReplayHeaders(replayCheck.record.headers))) {
+        if (claim.kind === 'replay') {
+          for (const [k, val] of Object.entries(filterReplayHeaders(claim.record.headers))) {
             res.setHeader(k, val)
           }
           next()
           return
+        }
+        if (claim.kind === 'waiting') {
+          res.setHeader('Retry-After', '1')
+          res.status(503).json({ error: 'Settlement in progress, retry with the same payment header' })
+          return
+        }
+        if (claim.kind === 'fallback') {
+          const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
+          if (replayCheck.kind === 'spent') {
+            res.status(402).json({ error: 'Payment already used' })
+            return
+          }
+          if (replayCheck.kind === 'replay') {
+            for (const [k, val] of Object.entries(filterReplayHeaders(replayCheck.record.headers))) {
+              res.setHeader(k, val)
+            }
+            next()
+            return
+          }
         }
       }
 
@@ -161,6 +184,9 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
         const challenge = result.challenge!
         res.status(402)
         challenge.headers.forEach((v: string, k: string) => res.setHeader(k, v))
+        if (idempotencyKey) {
+          await releaseSettlementClaim(seenTxStore, idempotencyKey, { logger, label: '[mpp-charge]', onCallbackError: opts.onCallbackError })
+        }
         res.send(await challenge.text())
         return
       }
