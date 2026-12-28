@@ -34,6 +34,7 @@ const CHANNEL_CONTRACT = 'CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUC
 const BAD_SIGNATURE = 'bad-signature-sentinel'
 
 let closeCalls: Array<{ amount: bigint; signature: Buffer }> = []
+let nextCloseError: Error | null = null
 
 mock.module('@stellar/mpp/channel/server', {
   namedExports: {
@@ -50,6 +51,7 @@ mock.module('@stellar/mpp/channel/server', {
     },
     close: async (opts: { amount: bigint; signature: Buffer }) => {
       closeCalls.push({ amount: opts.amount, signature: opts.signature })
+      if (nextCloseError) throw nextCloseError
       return 'mock-close-tx-hash'
     },
     // Express calls `stellar.channel(...)`, not `stellar(...)` directly. On
@@ -174,7 +176,10 @@ const manifest: RouteDockManifest = {
 
 type Orphan = { cumulativeAmount: string; voucherCount: number; reason: string }
 
-const providerOpts = (onOrphaned: (id: string, info: Orphan) => Promise<void>) =>
+const providerOpts = (
+  onOrphaned: (id: string, info: Orphan) => Promise<void>,
+  onSettled: (txHash: string, amount: string, mode: string) => Promise<void>,
+) =>
   ({
     asset: 'USDC',
     assetContract: ASSET_CONTRACT,
@@ -186,11 +191,13 @@ const providerOpts = (onOrphaned: (id: string, info: Orphan) => Promise<void>) =
     modes: ['mpp-session'],
     pricing: { 'mpp-session': { rate: '0.0001', channelFactory: CHANNEL_CONTRACT } },
     onOrphaned,
+    onSettled,
   }) as never
 
 interface Harness {
   url: string
   orphans: Orphan[]
+  settled: string[]
   /** Resolves once the route handler has started a response that is held open. */
   held: Promise<void>
   /** Make the next /price response stay open after writing its first chunk. */
@@ -214,9 +221,13 @@ function holdState() {
 
 async function makeExpress(): Promise<Harness> {
   const orphans: Orphan[] = []
+  const settled: string[] = []
   const hs = holdState()
   const app = express()
-  app.use(routedock(providerOpts(async (_id, info) => { orphans.push(info) })))
+  app.use(routedock(providerOpts(
+    async (_id, info) => { orphans.push(info) },
+    async (txHash) => { settled.push(txHash) },
+  )))
   app.get('/price', (_req: Request, res: ExpressResponse) => {
     if (hs.shouldHold()) {
       res.write('partial')
@@ -232,6 +243,7 @@ async function makeExpress(): Promise<Harness> {
   return {
     url: `http://127.0.0.1:${port}`,
     orphans,
+    settled,
     get held() { return hs.getHeld() },
     holdNext: hs.holdNext,
     close: async () => {
@@ -244,9 +256,13 @@ async function makeExpress(): Promise<Harness> {
 
 async function makeFastify(): Promise<Harness> {
   const orphans: Orphan[] = []
+  const settled: string[] = []
   const hs = holdState()
   const fastify = Fastify()
-  await fastify.register(routedockFastify(providerOpts(async (_id, info) => { orphans.push(info) })))
+  await fastify.register(routedockFastify(providerOpts(
+    async (_id, info) => { orphans.push(info) },
+    async (txHash) => { settled.push(txHash) },
+  )))
   fastify.get('/price', async (_request, reply) => {
     if (hs.shouldHold()) {
       reply.hijack()
@@ -261,6 +277,7 @@ async function makeFastify(): Promise<Harness> {
   return {
     url,
     orphans,
+    settled,
     get held() { return hs.getHeld() },
     holdNext: hs.holdNext,
     close: async () => {
@@ -287,6 +304,69 @@ for (const [name, make] of [['Express', makeExpress], ['Fastify', makeFastify]] 
         }
         assert.deepEqual(h.orphans, [])
       } finally {
+        await h.close()
+      }
+    })
+
+    it('replays a settled close on repeated DELETE and fires onSettled once', async () => {
+      closeCalls = []
+      nextCloseError = null
+      const h = await make()
+      try {
+        const first = await fetch(`${h.url}/price`, {
+          headers: { authorization: buildVoucherHeader({ amount: '1000', signature: 'ab'.repeat(64) }) },
+        })
+        assert.equal(first.status, 200)
+        await first.text()
+        await settle()
+
+        const del = () => fetch(`${h.url}/price`, {
+          method: 'DELETE',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ amount: '1000', signature: 'ab'.repeat(64) }),
+        })
+        const close1 = await del()
+        assert.equal(close1.status, 200)
+        const body1 = (await close1.json()) as { closeTxHash: string }
+        const close2 = await del()
+        assert.equal(close2.status, 200)
+        const body2 = (await close2.json()) as { closeTxHash: string }
+
+        assert.equal(body1.closeTxHash, 'mock-close-tx-hash')
+        assert.equal(body2.closeTxHash, 'mock-close-tx-hash')
+        assert.equal(closeCalls.length, 1, 'channelClose must run once for both DELETEs')
+        await settle()
+        assert.deepEqual(h.settled, ['mock-close-tx-hash'], 'onSettled must fire once')
+      } finally {
+        await h.close()
+      }
+    })
+
+    it('a DELETE after an external close returns 409 without settling', async () => {
+      closeCalls = []
+      nextCloseError = new Error('channel has been closed')
+      const h = await make()
+      try {
+        const first = await fetch(`${h.url}/price`, {
+          headers: { authorization: buildVoucherHeader({ amount: '1000', signature: 'ab'.repeat(64) }) },
+        })
+        assert.equal(first.status, 200)
+        await first.text()
+        await settle()
+
+        const res = await fetch(`${h.url}/price`, {
+          method: 'DELETE',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ amount: '1000', signature: 'ab'.repeat(64) }),
+        })
+        assert.equal(res.status, 409)
+        const body = (await res.json()) as { error: string }
+        assert.equal(body.error, 'channel_closed')
+        assert.equal(closeCalls.length, 1)
+        await settle()
+        assert.deepEqual(h.settled, [], 'onSettled must not fire for an external close')
+      } finally {
+        nextCloseError = null
         await h.close()
       }
     })

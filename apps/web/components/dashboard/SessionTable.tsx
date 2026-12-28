@@ -16,6 +16,7 @@ const STATUS_VARIANT: Record<Session['status'], StatusVariant> = {
   closing: 'warning',
   closed: 'neutral',
   failed: 'error',
+  refunded: 'warning',
 }
 
 interface SessionTableProps {

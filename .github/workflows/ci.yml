@@ -34,6 +34,42 @@ jobs:
           fetch-depth: 0
       - name: Apply migrations and seed
         run: bash scripts/check-migrations.sh
+      - name: Install pgTAP in the Postgres service
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          if [ -z "$POSTGRES_CONTAINER" ]; then
+            echo "::error::Could not find the Postgres 15 service container"
+            exit 1
+          fi
+          docker exec "$POSTGRES_CONTAINER" bash -lc 'apt-get update && apt-get install -y postgresql-15-pgtap'
+      - name: Run pgTAP database tests
+        shell: bash
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pgtap'
+          shopt -s nullglob
+          tests=(supabase/tests/*.sql)
+          if (( ${#tests[@]} == 0 )); then
+            echo "::error::No pgTAP test files found in supabase/tests/"
+            exit 1
+          fi
+          for test_file in "${tests[@]}"; do
+            echo "==> Running $test_file"
+            output="$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -X -qAt -f "$test_file" 2>&1)"
+            printf '%s\n' "$output"
+            if grep -Eq '^not ok([[:space:]]|$)' <<< "$output"; then
+              echo "::error::pgTAP assertions failed in $test_file"
+              exit 1
+            fi
+            if ! grep -Eq '^1\.\.[0-9]+' <<< "$output"; then
+              echo "::error::pgTAP test $test_file did not emit a TAP plan"
+              exit 1
+            fi
+            if grep -Eq 'Looks like you planned [0-9]+ tests? but ran [0-9]+' <<< "$output"; then
+              echo "::error::pgTAP test count mismatch in $test_file"
+              exit 1
+            fi
+          done
       - name: Show publication tables
         run: psql "$DATABASE_URL" -c "select tablename from pg_publication_tables where pubname='supabase_realtime' order by tablename;"
       - name: Re-apply migrations added by this change
