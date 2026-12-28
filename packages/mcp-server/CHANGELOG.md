@@ -1,5 +1,12 @@
 # @routedock/mcp-server
 
+## 0.4.2
+
+### Patch Changes
+
+- Updated dependencies [[`b5ae491`](https://github.com/winsznx/routedock/commit/b5ae49127249a620f89a59a488f0d6f894a6297a), [`976c866`](https://github.com/winsznx/routedock/commit/976c866312066f9406dc5fadd4d989fad328e53a), [`045e796`](https://github.com/winsznx/routedock/commit/045e796c4011de69a6a09aefaf49ee7c567729c4)]:
+  - @routedock/routedock@0.8.0
+
 ## 0.4.1
 
 ### Patch Changes
