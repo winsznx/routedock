@@ -47,6 +47,7 @@ export class SupabaseSeenTxStore implements SeenTxStore {
       .from('settlements')
       .select('tx_hash, headers, created_at')
       .eq('key', key)
+      .eq('status', 'settled')
       .maybeSingle()
 
     if (error) {
@@ -69,6 +70,10 @@ export class SupabaseSeenTxStore implements SeenTxStore {
         tx_hash: record.txHash,
         headers: record.headers ?? null,
         created_at: new Date(record.createdAt ?? Date.now()).toISOString(),
+        // Explicitly mark as settled so an in-flight pending row is promoted
+        // to a completed record (migration 010 adds status; upsert must set
+        // it here so a pending claim is not left in its in-flight state).
+        status: 'settled',
       },
       { onConflict: 'key' },
     )
