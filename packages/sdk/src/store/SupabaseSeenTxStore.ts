@@ -95,4 +95,38 @@ export class SupabaseSeenTxStore implements SeenTxStore {
     if (data == null) return Number.POSITIVE_INFINITY
     return data as number
   }
+
+  /**
+   * Atomically mark `key` as in-flight via the `begin_settlement_claim`
+   * Postgres function (migration 010). Returns `true` when this caller owns
+   * the claim, `false` when another caller holds a live claim or when a
+   * completed record already exists. Expired claims are taken over so a
+   * crashed process never permanently blocks a payment.
+   */
+  async begin(key: string, ttlMs: number): Promise<boolean> {
+    const { data, error } = await this.supabase.rpc('begin_settlement_claim', {
+      p_key: key,
+      p_ttl_ms: ttlMs,
+    })
+
+    if (error) {
+      throw new RouteDockNetworkError(`SupabaseSeenTxStore.begin failed: ${error.message}`)
+    }
+    return data === true
+  }
+
+  /**
+   * Drop a pending in-flight claim via the `release_settlement_claim`
+   * Postgres function (migration 010). No-op when the key has already been
+   * completed or does not exist.
+   */
+  async release(key: string): Promise<void> {
+    const { error } = await this.supabase.rpc('release_settlement_claim', {
+      p_key: key,
+    })
+
+    if (error) {
+      throw new RouteDockNetworkError(`SupabaseSeenTxStore.release failed: ${error.message}`)
+    }
+  }
 }

@@ -21,6 +21,8 @@ import {
   paymentIdempotencyKey,
   checkSettlementReplay,
   recordSettlement,
+  releaseSettlementClaim,
+  runWithSettlementClaim,
   type SeenTxStore,
 } from './SeenTxStore.js'
 import { readSettleResult } from '../internal/settleResult.js'
@@ -157,6 +159,11 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
       // settlement response instead of settling (and billing) a second time.
       // The key is scoped to this route so a payment settled elsewhere can
       // never replay here, and replays are capped + time-bounded.
+      //
+      // runWithSettlementClaim also handles in-flight retries (#832): when
+      // the first settlement is still running, a concurrent retry waits for
+      // the result and replays it, rather than racing to settle again and
+      // receiving a 402.
       const idempotencyKey = await paymentIdempotencyKey(
         (name) => {
           const v = req.headers[name.toLowerCase()]
@@ -170,19 +177,42 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
         },
       )
       if (idempotencyKey) {
-        const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
-        if (replayCheck.kind === 'spent') {
+        const claim = await runWithSettlementClaim(seenTxStore, idempotencyKey)
+        if (claim.kind === 'spent') {
           res.status(402).json({ error: 'Payment already used' })
           return
         }
-        if (replayCheck.kind === 'replay') {
-          if (replayCheck.record.headers) {
-            for (const [k, val] of Object.entries(replayCheck.record.headers)) {
+        if (claim.kind === 'replay') {
+          if (claim.record.headers) {
+            for (const [k, val] of Object.entries(claim.record.headers)) {
               res.setHeader(k, val)
             }
           }
           next()
           return
+        }
+        if (claim.kind === 'waiting') {
+          res.setHeader('Retry-After', '1')
+          res.status(503).json({ error: 'Settlement in progress, retry with the same payment header' })
+          return
+        }
+        // 'owned' or 'fallback': fall through to settle.
+        // For 'fallback', the store has no begin/release; use the old path.
+        if (claim.kind === 'fallback') {
+          const replayCheck = await checkSettlementReplay(seenTxStore, idempotencyKey)
+          if (replayCheck.kind === 'spent') {
+            res.status(402).json({ error: 'Payment already used' })
+            return
+          }
+          if (replayCheck.kind === 'replay') {
+            if (replayCheck.record.headers) {
+              for (const [k, val] of Object.entries(replayCheck.record.headers)) {
+                res.setHeader(k, val)
+              }
+            }
+            next()
+            return
+          }
         }
       }
 
@@ -211,6 +241,9 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
         const settleResult = await ozServer.settlePayment(payload, requirements)
         const outcome = readSettleResult(settleResult)
         if (!outcome.ok) {
+          if (idempotencyKey) {
+            await releaseSettlementClaim(seenTxStore, idempotencyKey, { logger, label: '[x402]', onCallbackError: opts.onCallbackError })
+          }
           await respondPaymentRequired('Payment settlement failed', outcome.reason)
           return
         }
@@ -229,6 +262,9 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
         if (!verifyResult.isValid) {
           // Same shape as a settlement failure: 402 + fresh requirements + reason,
           // so a protocol-following client can retry or report why it was refused.
+          if (idempotencyKey) {
+            await releaseSettlementClaim(seenTxStore, idempotencyKey, { logger, label: '[x402]', onCallbackError: opts.onCallbackError })
+          }
           await respondPaymentRequired(
             'Payment verification failed',
             (verifyResult as { invalidReason?: string }).invalidReason,
@@ -241,6 +277,9 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
         )
         const outcome = readSettleResult(settleResult)
         if (!outcome.ok) {
+          if (idempotencyKey) {
+            await releaseSettlementClaim(seenTxStore, idempotencyKey, { logger, label: '[x402]', onCallbackError: opts.onCallbackError })
+          }
           await respondPaymentRequired('Payment settlement failed', outcome.reason)
           return
         }
