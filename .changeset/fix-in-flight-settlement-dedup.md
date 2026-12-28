@@ -1,5 +1,5 @@
 ---
-'@routedock/routedock': patch
+"@routedock/routedock": patch
 ---
 
 fix(seenTxStore): prevent 402 for in-flight settlement retries (#832)
