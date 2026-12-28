@@ -54,6 +54,14 @@ export interface SessionReconcilerOptions {
   readClosedChannel?: ClosedChannelReader
   /** Failed close attempts before a row is moved to the terminal `failed` status. Default 5. */
   maxReconcileAttempts?: number
+  /**
+   * Minimum inactivity before a `closing` row is treated as abandoned, in
+   * milliseconds. Only rows whose `updated_at` is older than this are closed
+   * on-chain, so a session that resumed and kept verifying vouchers is left
+   * alone. Keep it above the largest `idleTimeoutMs` any provider sets.
+   * Default 30 minutes.
+   */
+  minIdleMs?: number
 }
 
 export interface ReconciliationStats {
@@ -71,6 +79,14 @@ export interface ReconciliationStats {
 }
 
 const DEFAULT_MAX_RECONCILE_ATTEMPTS = 5
+
+/**
+ * Default inactivity window for a `closing` row. The documented wiring flags a
+ * session orphaned after `idleTimeoutMs: 5 * 60_000` and runs the reconciler
+ * every 15 minutes, so anything under ~20 minutes would close live sessions
+ * that resumed between two cron runs (#811).
+ */
+const DEFAULT_MIN_IDLE_MS = 30 * 60_000
 
 export function decimalToStroops(amountStr: string): bigint {
   return usdcToStroops(amountStr)
@@ -94,6 +110,10 @@ export async function reconcileAbandonedSessions(
     errors: [],
   }
   const maxAttempts = opts.maxReconcileAttempts ?? DEFAULT_MAX_RECONCILE_ATTEMPTS
+  const minIdleMs = opts.minIdleMs ?? DEFAULT_MIN_IDLE_MS
+  // A voucher write bumps `updated_at` through the existing trigger, so a row
+  // that is still being paid is newer than this cutoff and never selected.
+  const idleCutoffMs = Date.now() - minIdleMs
 
   const payeeKeypair = Keypair.fromSecret(opts.payeeSecretKey)
   const networkId = MPP_NETWORK[opts.network]
@@ -102,7 +122,7 @@ export async function reconcileAbandonedSessions(
     // Query for sessions in "closing" state with no settlement_tx_hash
     const { data: closingSessions, error } = await opts.supabase
       .from('sessions')
-      .select('channel_id, channel_contract, cumulative_amount, last_signature, settlement_tx_hash, reconcile_attempts')
+      .select('channel_id, channel_contract, cumulative_amount, last_signature, settlement_tx_hash, reconcile_attempts, updated_at')
       .eq('status', 'closing')
       .eq('network', opts.network)
       .eq('payee', payeeKeypair.publicKey())
@@ -115,14 +135,26 @@ export async function reconcileAbandonedSessions(
       throw new Error(`Failed to query sessions: ${error.message}`)
     }
 
-    stats.orphanedCount = closingSessions?.length ?? 0
+    // Only rows nobody has touched for `minIdleMs` are abandoned. A row the
+    // reconciler already attempted is exempt: its `updated_at` was bumped by
+    // this job's own retry bookkeeping, not by session activity (#811).
+    const abandonedSessions = (closingSessions ?? []).filter((session) => {
+      if ((session.reconcile_attempts ?? 0) > 0) return true
+      const updatedAt = Date.parse(String(session.updated_at ?? ''))
+      // A row without a readable timestamp cannot be shown to be live, so it
+      // stays eligible rather than being skipped forever.
+      if (!Number.isFinite(updatedAt)) return true
+      return updatedAt < idleCutoffMs
+    })
 
-    if (!closingSessions || closingSessions.length === 0) {
+    stats.orphanedCount = abandonedSessions.length
+
+    if (abandonedSessions.length === 0) {
       return stats
     }
 
     // Attempt to recover each session
-    for (const session of closingSessions) {
+    for (const session of abandonedSessions) {
       const channelId = session.channel_contract || session.channel_id
       let closeAmount: bigint | undefined
       try {

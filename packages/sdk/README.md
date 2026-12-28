@@ -566,6 +566,9 @@ export default {
       supabase,
       network: 'testnet',
       payeeSecretKey: env.STELLAR_PAYEE_SECRET,
+      // Only rows untouched for this long are treated as abandoned. Keep it
+      // above the largest idleTimeoutMs you set. Default 30 minutes.
+      minIdleMs: 30 * 60_000,
       onRecovered: async (channelId, txHash, totalPaid) => {
         console.log(`[reconcile] recovered ${channelId}: ${txHash} (${totalPaid} USDC)`)
       },
@@ -583,6 +586,36 @@ Trigger it on a schedule in `wrangler.jsonc`:
   }
 }
 ```
+
+A flagged session can still come back. The agent's connection drops, it retries,
+and the same channel pays again — so a `closing` row is not proof of
+abandonment. Two things keep a live session from being settled underneath the
+agent: `onSessionResumed` moves the row back to `open` (and resets
+`reconcile_attempts` so it gets the full grace window if re-flagged), and
+`minIdleMs` stops the reconciler from closing a row that was touched recently.
+
+```ts
+app.use('*', routedockHono({
+  // ...
+  idleTimeoutMs: 5 * 60_000,
+  onSessionResumed: async (channelId, info) => {
+    // Never carry cumulative_amount in the same update (see the monotonic
+    // trigger above), and the `status` filter is what keeps closed / failed /
+    // refunded rows untouched.
+    await supabase.from('sessions')
+      .update({ status: 'open', reconcile_attempts: 0 })
+      .eq('channel_id', channelId)
+      .eq('status', 'closing')
+  },
+}))
+```
+
+`onSessionResumed` fires once per orphan flag, on the first verified voucher
+after it, and before `onVoucher` for that voucher. `cumulativeAmount` and
+`lastSignature` describe the resuming voucher, `voucherCount` includes it, and `reason` is what had flagged the
+session (`'connection-closed'` or `'idle-timeout'`). Wired but not handled, a
+throwing callback is logged and reported through `onCallbackError`, and the
+paid request still succeeds.
 
 When `close()` reports that the channel is already closed on-chain, the
 reconciler reads the channel's `withdrawn()` state and settlement events through

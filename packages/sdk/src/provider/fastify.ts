@@ -8,7 +8,11 @@ import { createMppSessionHandler } from './MppSessionHandler.js'
 import { signManifest } from '../manifest/sign.js'
 import type { RouteDockManifest, PaymentMode } from '../types.js'
 import type { SeenTxStore } from './SeenTxStore.js'
-import type { MppSessionHandlerOptions, OrphanedSessionInfo } from './MppSessionHandler.js'
+import type {
+  MppSessionHandlerOptions,
+  OrphanedSessionInfo,
+  SessionResumedInfo,
+} from './MppSessionHandler.js'
 import type { RouteDockLogger } from '../internal/logger.js'
 import type { VaultSettlementConfig } from '../internal/vaultConfig.js'
 
@@ -32,6 +36,8 @@ export interface RouteDockFastifyOptions {
   onVoucher?: (channelId: string, voucherIndex: number, cumulativeAmount: string, signature: string) => Promise<void>
   onCallbackError?: (err: unknown, cbName: string) => void
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  /** Called once when an mpp-session flagged orphaned serves another verified voucher. */
+  onSessionResumed?: (channelId: string, info: SessionResumedInfo) => Promise<void>
   idleTimeoutMs?: number
   /**
    * Persistent store backing mpp-session channel state and verified voucher
@@ -278,6 +284,7 @@ export function routedockFastify(opts: RouteDockFastifyOptions): FastifyPluginAs
           ...(opts.onVoucher ? { onVoucher: opts.onVoucher } : {}),
           ...(opts.onCallbackError ? { onCallbackError: opts.onCallbackError } : {}),
           ...(opts.onOrphaned ? { onOrphaned: opts.onOrphaned } : {}),
+          ...(opts.onSessionResumed ? { onSessionResumed: opts.onSessionResumed } : {}),
           ...(opts.idleTimeoutMs != null ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
           ...(opts.sessionStore ? { sessionStore: opts.sessionStore } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),

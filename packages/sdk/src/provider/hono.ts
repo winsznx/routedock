@@ -27,7 +27,11 @@ import {
   type ChannelVerifyCredential,
 } from './mppCompatibility.js'
 import type { Method } from 'mppx'
-import { type ChannelStore, type OrphanedSessionInfo } from './MppSessionHandler.js'
+import {
+  type ChannelStore,
+  type OrphanedSessionInfo,
+  type SessionResumedInfo,
+} from './MppSessionHandler.js'
 import { base64ToUtf8, hexToBytes } from './encoding.js'
 import {
   InMemorySeenTxStore,
@@ -87,6 +91,12 @@ export interface RouteDockHonoOptions {
    * close. Persist the session as `closing` for the SessionReconciler.
    */
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  /**
+   * Called once when an mpp-session that was flagged orphaned serves another
+   * verified voucher. Move the persisted row from `closing` back to `open`
+   * here so the reconciler leaves the live session alone.
+   */
+  onSessionResumed?: (channelId: string, info: SessionResumedInfo) => Promise<void>
   /** Idle timeout (ms) after which an mpp-session is flagged orphaned. */
   idleTimeoutMs?: number
   /**
@@ -611,6 +621,8 @@ function createMppSessionHandlerState(
   let voucherCount = 0
   let sessionOpened = false
   let orphanFlagged = false
+  // Why `orphanFlagged` was set, reported back on the resume signal.
+  let orphanFlagReason: 'connection-closed' | 'idle-timeout' = 'idle-timeout'
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let settledCleanly = false
   let abortListenerArmed = false
@@ -701,6 +713,8 @@ function createMppSessionHandlerState(
     await loadPersistedRecord()
     if (!sessionOpened || settledCleanly || orphanFlagged) return
     orphanFlagged = true
+    orphanFlagReason = reason
+    abortListenerArmed = false
     clearIdleTimer()
 
     const cumulativeAmount = record ? (Number(record.amount) / 1e7).toFixed(7) : '0.0000000'
@@ -754,6 +768,12 @@ function createMppSessionHandlerState(
 
     voucherCount++
     // Voucher activity — this session is alive again.
+    //
+    // A verified voucher on a flagged session means the agent came back: clear
+    // the flag and tell the app to take the row out of `closing` before the
+    // reconciler settles a live channel on-chain (#811).
+    const wasOrphaned = orphanFlagged
+    const resumeReason = orphanFlagReason
     settledCleanly = false
     orphanFlagged = false
     armIdleTimer()
@@ -768,6 +788,20 @@ function createMppSessionHandlerState(
       voucherCount,
       sessionOpened: true,
     })
+
+    if (wasOrphaned && opts.onSessionResumed) {
+      try {
+        await opts.onSessionResumed(sessionPricing.channelFactory, {
+          cumulativeAmount: (Number(record.amount) / 1e7).toFixed(7),
+          lastSignature: record.signature,
+          voucherCount,
+          reason: resumeReason,
+        })
+      } catch (err) {
+        logger('error', '[mpp-session] onSessionResumed handler failed', { error: err })
+        opts.onCallbackError?.(err, 'onSessionResumed')
+      }
+    }
 
     if (!wasOpened) {
       if (opts.onSessionOpen) {
