@@ -17,7 +17,8 @@ import { RouteDockNetworkError } from '../errors.js'
  *
  * Requires the `settlements` table from migration `003_settlement_idempotency`
  * and the `claim_settlement_replay` function from migration
- * `006_settlement_replay_limit`:
+ * `006_settlement_replay_limit`, and the `begin_settlement_claim` /
+ * `release_settlement_claim` functions from migration `012_settlement_in_flight`:
  *
  * ```sql
  * CREATE TABLE settlements (
@@ -103,7 +104,7 @@ export class SupabaseSeenTxStore implements SeenTxStore {
 
   /**
    * Atomically mark `key` as in-flight via the `begin_settlement_claim`
-   * Postgres function (migration 010). Returns `true` when this caller owns
+   * Postgres function (migration 012). Returns `true` when this caller owns
    * the claim, `false` when another caller holds a live claim or when a
    * completed record already exists. Expired claims are taken over so a
    * crashed process never permanently blocks a payment.
@@ -122,7 +123,7 @@ export class SupabaseSeenTxStore implements SeenTxStore {
 
   /**
    * Drop a pending in-flight claim via the `release_settlement_claim`
-   * Postgres function (migration 010). No-op when the key has already been
+   * Postgres function (migration 012). No-op when the key has already been
    * completed or does not exist.
    */
   async release(key: string): Promise<void> {
