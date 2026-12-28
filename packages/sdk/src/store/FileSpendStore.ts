@@ -69,7 +69,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
  *
  * ### Per-scope accounting
  * The file holds one accumulator per {@link SpendScope}
- * (`${network}:${walletPublicKey}:${asset}`, supplied by `RouteDockClient`):
+ * (`${network}:${payerAddress}:${asset}`, supplied by `RouteDockClient`):
  * `{ "version": 2, "scopes": { "<scope>": { date, totalMicros, endpoints } } }`.
  * Clients on different networks or wallets can share one path and each enforce
  * only their own spend. A file written before scoping existed (a single bare

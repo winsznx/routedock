@@ -55,7 +55,7 @@ describe('registerProvider', () => {
 
   type Call = { op: 'select' | 'upsert' | 'update'; payload?: Record<string, unknown>; options?: Record<string, unknown> }
 
-  function recordingSupabase(existing: { manifest_digest: string | null; last_seen_at: string } | null) {
+  function recordingSupabase(existing: { manifest_digest: string | null; last_seen_at: string; verified?: boolean } | null) {
     const calls: Call[] = []
     const client = {
       from(table: string) {
@@ -175,6 +175,32 @@ describe('registerProvider', () => {
     const changed = recordingSupabase({ manifest_digest: 'old-digest', last_seen_at: new Date().toISOString() })
     await registerProvider({ supabase: changed.client, manifest: signed, baseUrl: 'https://api.test' })
     assert.equal(changed.writes().map((c) => c.op).join(), 'upsert')
+  })
+
+
+  it('warns when a manifest change will invalidate an existing verified provider', async () => {
+    const signed = signManifest(rawManifest, secret)
+    const warnings: string[] = []
+    const logger = (level: string, message: string) => {
+      if (level === 'warn') warnings.push(message)
+    }
+    const existing = recordingSupabase({
+      manifest_digest: 'previous-manifest-digest',
+      last_seen_at: new Date().toISOString(),
+      verified: true,
+    })
+
+    await registerProvider({
+      supabase: existing.client,
+      manifest: signed,
+      baseUrl: 'https://api.test',
+      logger,
+    })
+
+    assert.equal(existing.writes().map((call) => call.op).join(), 'upsert')
+    assert.equal(warnings.length, 1)
+    assert.ok(warnings[0]!.includes('database guard will clear providers.verified'))
+    assert.match(warnings[0]!, /re-verify this provider/)
   })
 
   it('supports positional arguments overload', async () => {

@@ -191,6 +191,27 @@ describe('pay_for_data / open_session bind the registered payee (#762)', () => {
     assert.deepEqual(seen.openSession, { expectedPayee: registeredPayee.publicKey() })
   })
 
+  it('open_session rejects a foreign-signed manifest before resolving the endpoint or calling openSession', async () => {
+    // #given a registry-bound bare origin whose server serves a manifest signed by another key.
+    const foreign = await startServer(attacker)
+    try {
+      const { client, calls, seen } = spyClient()
+      const deps = depsFor(new FixedRegistry([record(foreign.baseUrl)]), client)
+
+      // #when the agent asks to open a session against the bare origin.
+      const result = await handleOpenSession({ url: foreign.baseUrl }, deps, 'SCOMMITMENT')
+
+      // #then the manifest fails payee binding before endpoint resolution or openSession.
+      assert.equal(result.isError, true)
+      const body = JSON.parse((result.content[0] as { text: string }).text) as { error: string }
+      assert.match(body.error, /signature verification/i)
+      assert.equal(calls.openSession, 0)
+      assert.equal(seen.openSession, undefined)
+    } finally {
+      await close(foreign.server)
+    }
+  })
+
   it('does not bind unlisted URLs or unverified (self-asserted) payees', async () => {
     const unlisted = spyClient()
     await handlePayForData(
