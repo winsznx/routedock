@@ -15,16 +15,19 @@ import { RouteDockNetworkError } from '../errors.js'
  * would not, since a retry can outrun propagation and reintroduce the double
  * settle.
  *
- * Requires the `settlements` table from migration `003_settlement_idempotency`
- * and the `claim_settlement_replay` function from migration
- * `006_settlement_replay_limit`:
+ * Requires the `settlements` table from migration `003_settlement_idempotency`,
+ * the `claim_settlement_replay` function from migration
+ * `006_settlement_replay_limit`, and the pending-claim functions from migration
+ * `010_settlement_claim`:
  *
  * ```sql
  * CREATE TABLE settlements (
- *   key        TEXT PRIMARY KEY,
- *   tx_hash    TEXT,
- *   headers    JSONB,
- *   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+ *   key             TEXT PRIMARY KEY,
+ *   tx_hash         TEXT,
+ *   headers         JSONB,
+ *   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ *   status          TEXT NOT NULL DEFAULT 'settled',
+ *   claim_expires_at TIMESTAMPTZ
  * );
  * ```
  *
@@ -45,7 +48,7 @@ export class SupabaseSeenTxStore implements SeenTxStore {
   async get(key: string): Promise<SettlementRecord | undefined> {
     const { data, error } = await this.supabase
       .from('settlements')
-      .select('tx_hash, headers, created_at')
+      .select('tx_hash, headers, created_at, status')
       .eq('key', key)
       .maybeSingle()
 
@@ -53,6 +56,8 @@ export class SupabaseSeenTxStore implements SeenTxStore {
       throw new RouteDockNetworkError(`SupabaseSeenTxStore.get failed: ${error.message}`)
     }
     if (!data) return undefined
+    // A pending row is an in-flight claim, not a completed settlement.
+    if (data.status === 'pending') return undefined
 
     const headers = data.headers as Record<string, string> | null
     return {
@@ -69,12 +74,42 @@ export class SupabaseSeenTxStore implements SeenTxStore {
         tx_hash: record.txHash,
         headers: record.headers ?? null,
         created_at: new Date(record.createdAt ?? Date.now()).toISOString(),
+        status: 'settled',
+        claim_expires_at: null,
       },
       { onConflict: 'key' },
     )
 
     if (error) {
       throw new RouteDockNetworkError(`SupabaseSeenTxStore.set failed: ${error.message}`)
+    }
+  }
+
+  /**
+   * Atomically claim the right to settle `key` through `begin_settlement`
+   * (migration 010). The single INSERT ... ON CONFLICT takes over only an
+   * expired pending claim, never a live one or a completed settlement.
+   */
+  async begin(key: string, ttlMs: number): Promise<boolean> {
+    const { data, error } = await this.supabase.rpc('begin_settlement', {
+      p_key: key,
+      p_ttl_ms: ttlMs,
+    })
+
+    if (error) {
+      throw new RouteDockNetworkError(`SupabaseSeenTxStore.begin failed: ${error.message}`)
+    }
+    return data === true
+  }
+
+  /** Release a pending claim after a failed settlement. */
+  async release(key: string): Promise<void> {
+    const { error } = await this.supabase.rpc('release_settlement', {
+      p_key: key,
+    })
+
+    if (error) {
+      throw new RouteDockNetworkError(`SupabaseSeenTxStore.release failed: ${error.message}`)
     }
   }
 

@@ -135,6 +135,38 @@ describe('InMemorySeenTxStore.claimReplay', () => {
   })
 })
 
+describe('InMemorySeenTxStore claims', () => {
+  it('gives the claim to one caller at a time', () => {
+    const store = new InMemorySeenTxStore({ warn: false })
+    assert.equal(store.begin('k', 60_000), true)
+    assert.equal(store.begin('k', 60_000), false)
+    store.release('k')
+    assert.equal(store.begin('k', 60_000), true)
+  })
+
+  it('does not claim a completed settlement', () => {
+    const store = new InMemorySeenTxStore({ warn: false })
+    store.set('k', { txHash: 'tx', createdAt: Date.now() })
+    assert.equal(store.begin('k', 60_000), false)
+  })
+
+  it('clears a pending claim when the settlement is recorded', () => {
+    const store = new InMemorySeenTxStore({ warn: false })
+    assert.equal(store.begin('k', 60_000), true)
+    store.set('k', { txHash: 'tx', createdAt: Date.now() })
+    assert.equal(store.begin('k', 60_000), false)
+    assert.equal(store.get('k')?.txHash, 'tx')
+  })
+
+  it('takes over an expired claim', async () => {
+    const store = new InMemorySeenTxStore({ warn: false })
+    assert.equal(store.begin('k', 1), true)
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(store.begin('k', 60_000), true)
+    assert.equal(store.begin('k', 60_000), false)
+  })
+})
+
 describe('paymentIdempotencyKey', () => {
   const key = async (h: Record<string, string>, scope: SettlementScope = SCOPE) =>
     await paymentIdempotencyKey((name) => h[name], scope)

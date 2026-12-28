@@ -69,6 +69,25 @@ export interface SeenTxStore {
    * {@link SettlementRecord.createdAt}.
    */
   claimReplay?(key: string): Promise<number> | number
+  /**
+   * Optionally, atomically claim the right to settle `key` for `ttlMs`.
+   *
+   * Returns `true` only when this caller owns the settlement: the key has no
+   * completed settlement and no live claim. Returns `false` when another
+   * request already owns the settlement (or one completed meanwhile). A claim
+   * whose TTL has elapsed is taken over, so a crashed isolate cannot block a
+   * payment forever.
+   *
+   * Optional so a custom store that implements only `get`/`set` keeps working
+   * (it simply gets no concurrent-retry deduplication).
+   */
+  begin?(key: string, ttlMs: number): Promise<boolean> | boolean
+  /**
+   * Optionally, release a claim previously taken with {@link begin} after the
+   * settlement failed, so a corrected retry can try again. Must not remove a
+   * completed settlement record.
+   */
+  release?(key: string): Promise<void> | void
 }
 
 export interface InMemorySeenTxStoreOptions {
@@ -95,6 +114,26 @@ export const SETTLEMENT_REPLAY_WINDOW_MS = 60_000
  */
 export const MAX_SETTLEMENT_REPLAYS = 1
 
+/**
+ * How long a settlement claim stays live before another request may take over.
+ * Must comfortably exceed a facilitator confirmation poll so a healthy in-flight
+ * settlement is never claimed twice, while still recovering from a crashed
+ * isolate.
+ */
+export const SETTLEMENT_CLAIM_TTL_MS = 120_000
+
+/**
+ * How long a duplicate request waits for an in-flight settlement before
+ * answering 503 with `Retry-After` instead of a 402.
+ */
+export const SETTLEMENT_WAIT_TIMEOUT_MS = 5_000
+
+/** Poll interval while waiting for another request's settlement to finish. */
+export const SETTLEMENT_WAIT_POLL_MS = 50
+
+/** Seconds advertised in `Retry-After` on a 503 settlement-in-progress reply. */
+export const SETTLEMENT_RETRY_AFTER_SECONDS = 1
+
 /** Outcome of checking whether an idempotency key may replay a settlement. */
 export type SettlementReplayCheck =
   | { kind: 'miss' }
@@ -119,9 +158,10 @@ export async function recordSettlement(
     label: string
     onCallbackError?: ((err: unknown, cb: string) => void) | undefined
   },
-): Promise<void> {
+): Promise<boolean> {
   try {
     await store.set(key, record)
+    return true
   } catch (err) {
     ctx.logger('error', `${ctx.label} seenTxStore.set failed after settlement`, { error: err })
     try {
@@ -129,6 +169,7 @@ export async function recordSettlement(
     } catch (cbErr) {
       ctx.logger('error', `${ctx.label} onCallbackError threw`, { error: cbErr })
     }
+    return false
   }
 }
 
@@ -184,6 +225,7 @@ export async function checkSettlementReplay(
 export class InMemorySeenTxStore implements SeenTxStore {
   private readonly map = new Map<string, SettlementRecord>()
   private readonly replayCounts = new Map<string, number>()
+  private readonly claims = new Map<string, number>()
   private readonly order: string[] = []
 
   constructor(maxEntriesOrOptions: number | InMemorySeenTxStoreOptions = 10_000) {
@@ -215,6 +257,7 @@ export class InMemorySeenTxStore implements SeenTxStore {
   }
 
   set(key: string, record: SettlementRecord): void {
+    this.claims.delete(key)
     if (!this.map.has(key)) {
       this.order.push(key)
       if (this.order.length > this.maxEntries) {
@@ -222,6 +265,7 @@ export class InMemorySeenTxStore implements SeenTxStore {
         if (evicted !== undefined) {
           this.map.delete(evicted)
           this.replayCounts.delete(evicted)
+          this.claims.delete(evicted)
         }
       }
     }
@@ -233,6 +277,19 @@ export class InMemorySeenTxStore implements SeenTxStore {
     const next = (this.replayCounts.get(key) ?? 0) + 1
     this.replayCounts.set(key, next)
     return next
+  }
+
+  begin(key: string, ttlMs: number): boolean {
+    if (this.map.has(key)) return false
+    const now = Date.now()
+    const existing = this.claims.get(key)
+    if (existing !== undefined && existing > now) return false
+    this.claims.set(key, now + ttlMs)
+    return true
+  }
+
+  release(key: string): void {
+    this.claims.delete(key)
   }
 }
 
