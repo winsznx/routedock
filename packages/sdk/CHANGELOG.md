@@ -1,5 +1,17 @@
 # @routedock/routedock
 
+## 0.8.0
+
+### Minor Changes
+
+- [#875](https://github.com/winsznx/routedock/pull/875) [`976c866`](https://github.com/winsznx/routedock/commit/976c866312066f9406dc5fadd4d989fad328e53a) Thanks [@Azintar](https://github.com/Azintar)! - Emit `onSessionResumed(channelId, info)` once when a flagged `mpp-session` verifies another voucher across Express, Fastify, and Hono ([#811](https://github.com/winsznx/routedock/issues/811)), and add `minIdleMs` (default 30 minutes) to `reconcileAbandonedSessions` so recently active `closing` rows are not closed on-chain. Rows with `reconcile_attempts > 0` remain eligible for retries, and `provider-b` now resets `status` to `'open'` and `reconcile_attempts` to `0` on resume.
+
+### Patch Changes
+
+- [#860](https://github.com/winsznx/routedock/pull/860) [`b5ae491`](https://github.com/winsznx/routedock/commit/b5ae49127249a620f89a59a488f0d6f894a6297a) Thanks [@Olajcodes](https://github.com/Olajcodes)! - `routedockHono` now arms the mpp-session abort guard on every verified request instead of only the first one in a session, so a client that drops during a later voucher's response is reported to `onOrphaned` with `reason: 'connection-closed'`. Each listener is removed once its response finishes, so tearing down a completed request can no longer flag a live session.
+
+- [#870](https://github.com/winsznx/routedock/pull/870) [`045e796`](https://github.com/winsznx/routedock/commit/045e796c4011de69a6a09aefaf49ee7c567729c4) Thanks [@Azintar](https://github.com/Azintar)! - Log a warning in `registerProvider` when a manifest update targets a currently verified provider, noting that the database guard (migration `011_invalidate_verified_provider_changes.sql`) will clear `providers.verified` until an operator re-verifies it ([#807](https://github.com/winsznx/routedock/issues/807)).
+
 ## 0.7.1
 
 ### Patch Changes
