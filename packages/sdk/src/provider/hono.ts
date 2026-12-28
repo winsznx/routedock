@@ -16,6 +16,7 @@ import { signManifest } from '../manifest/sign.js'
 import { resolvePayee } from '../internal/payee.js'
 import { usdcToUnits } from '../internal/usdc.js'
 import { extractPayerAddress } from './payer.js'
+import { createLocalFacilitator } from './internal/localFacilitator.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import {
   channelAuthorizer,
@@ -24,7 +25,11 @@ import {
   type ChannelVerifyCredential,
 } from './mppCompatibility.js'
 import type { Method } from 'mppx'
-import { type ChannelStore, type OrphanedSessionInfo } from './MppSessionHandler.js'
+import {
+  type ChannelStore,
+  type OrphanedSessionInfo,
+  type SessionResumedInfo,
+} from './MppSessionHandler.js'
 import { base64ToUtf8, hexToBytes } from './encoding.js'
 import {
   InMemorySeenTxStore,
@@ -41,6 +46,13 @@ import { createLocalX402Settler, type LocalSettlementRetry } from './internal/x4
 import { createSponsoredCharge, type SponsoredCharge } from './internal/sponsoredCharge.js'
 import { withAccount } from './internal/accountQueue.js'
 import { queueChannelSubmissions } from './internal/channelSubmissions.js'
+import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
+import {
+  readStoredCumulative,
+  resolveSessionDelete,
+  voucherRecordKey as buildVoucherRecordKey,
+} from './internal/sessionClose.js'
+import { filterReplayHeaders, pickPaymentHeaders } from './internal/paymentHeaders.js'
 import {
   resolveVaultSettlementConfig,
   type VaultSettlementConfig,
@@ -81,6 +93,12 @@ export interface RouteDockHonoOptions {
    * close. Persist the session as `closing` for the SessionReconciler.
    */
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  /**
+   * Called once when an mpp-session that was flagged orphaned serves another
+   * verified voucher. Move the persisted row from `closing` back to `open`
+   * here so the reconciler leaves the live session alone.
+   */
+  onSessionResumed?: (channelId: string, info: SessionResumedInfo) => Promise<void>
   /** Idle timeout (ms) after which an mpp-session is flagged orphaned. */
   idleTimeoutMs?: number
   /**
@@ -145,6 +163,8 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
     settlementSignerSecrets(opts),
     opts.settlementRetry,
   )
+  // Shared with the other adapter: accepts agent-vault (C...) payers (#831).
+  const localFacilitator = createLocalFacilitator([signer])
 
   let ozServer: x402ResourceServer | null = null
   if (useOzFacilitator) {
@@ -418,10 +438,8 @@ function createMppChargeHonoHandler(opts: RouteDockHonoOptions): MiddlewareHandl
           return c.json({ error: 'Payment already used' }, 402)
         }
         if (replayCheck.kind === 'replay') {
-          if (replayCheck.record.headers) {
-            for (const [k, val] of Object.entries(replayCheck.record.headers)) {
-              c.header(k, val)
-            }
+          for (const [k, val] of Object.entries(filterReplayHeaders(replayCheck.record.headers))) {
+            c.header(k, val)
           }
           await next()
           return
@@ -465,14 +483,13 @@ function createMppChargeHonoHandler(opts: RouteDockHonoOptions): MiddlewareHandl
         return new Response(await challenge.text(), { status: 402, headers })
       }
 
-      const receipt = result.withReceipt!(new Response(''))
-      const receiptHeaders: Record<string, string> = {}
-      receipt.headers.forEach((v: string, k: string) => {
-        c.header(k, v)
-        receiptHeaders[k] = v
-      })
+      // Copy only the payment headers: the placeholder Response carries a
+      // Content-Type that would override the route's own (#830).
+      const receipt = result.withReceipt!(new Response(null))
+      const receiptHeaders = pickPaymentHeaders(receipt.headers)
+      for (const [k, v] of Object.entries(receiptHeaders)) c.header(k, v)
 
-      const receiptHeader = receipt.headers.get('payment-receipt')
+      const receiptHeader = receiptHeaders['payment-receipt']
       let reference: string | undefined
       if (receiptHeader) {
         try {
@@ -533,7 +550,69 @@ interface DeleteContext {
   json: (data: unknown, status?: number) => Response
 }
 interface SignalContext {
-  req: { raw: { signal?: AbortSignal } }
+  req: { raw: { signal?: AbortSignal; method: string } }
+  env?: unknown
+}
+
+/** Abort listener scoped to one verified request. */
+interface AbortGuard {
+  /** Call once the downstream handler has produced `c.res`. */
+  trackResponse(c: { res: Response }): void
+  /** Stop listening: this request can no longer flag the session. */
+  detach(): void
+}
+
+/** The parts of Node's `ServerResponse` the abort guard reads. */
+interface NodeOutgoing {
+  writableFinished: boolean
+  once(event: 'finish', listener: () => void): unknown
+  off(event: 'finish', listener: () => void): unknown
+}
+
+/** `@hono/node-server` exposes the Node response as `c.env.outgoing`. */
+function nodeOutgoing(env: unknown): NodeOutgoing | undefined {
+  const outgoing = (env as { outgoing?: Partial<NodeOutgoing> } | undefined)?.outgoing
+  return typeof outgoing?.writableFinished === 'boolean' &&
+    typeof outgoing.once === 'function' &&
+    typeof outgoing.off === 'function'
+    ? (outgoing as NodeOutgoing)
+    : undefined
+}
+
+/**
+ * Pass `body` through unchanged, calling `onSettled` once the source has been
+ * read to the end (or has failed on the server side). A consumer `cancel` is
+ * deliberately not treated as settled: that is a disconnect, and the abort
+ * listener must still be attached when the signal fires.
+ */
+function trackBody(
+  body: ReadableStream<Uint8Array>,
+  onSettled: () => void,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader()
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read()
+          if (done) {
+            onSettled()
+            controller.close()
+          } else {
+            controller.enqueue(value)
+          }
+        } catch (err) {
+          onSettled()
+          controller.error(err)
+        }
+      },
+      cancel(reason) {
+        return reader.cancel(reason)
+      },
+    },
+    // No read-ahead, so "read to the end" reflects what the runtime consumed.
+    { highWaterMark: 0 },
+  )
 }
 
 /**
@@ -548,8 +627,8 @@ interface MppSessionHandlerState {
   mppx: unknown
   /** Handle a DELETE channel-close request; returns the HTTP response. */
   handleDelete(c: DeleteContext): Promise<Response>
-  /** Arm the connection-closed orphan guard (idempotent). */
-  armAbortGuard(c: SignalContext): void
+  /** Arm the connection-closed orphan guard for this request only. */
+  armAbortGuard(c: SignalContext): AbortGuard
 }
 
 /** The last verified voucher: amount, its signature, and the payer it named. */
@@ -567,13 +646,13 @@ function createMppSessionHandlerState(
   const networkId = CAIP2[opts.network] as 'stellar:testnet' | 'stellar:pubnet'
   const payeeKeypair = Keypair.fromSecret(opts.payeeSecretKey)
   const logger = resolveLogger(opts.logger)
-  const voucherRecordKey = `routedock:session:voucher:${sessionPricing.channelFactory}`
+  const voucherRecordKey = buildVoucherRecordKey(sessionPricing.channelFactory)
+  // Kept after a clean close, and deliberately NOT cleared by the DELETE
+  // reset, so a retried close replays the settlement this handler already
+  // broadcast instead of closing the channel twice (#819).
+  const closeRecordKey = `routedock:session:close:${sessionPricing.channelFactory}`
 
   const innerStore = opts.sessionStore ?? Store.memory()
-  // mppx's own cumulative entry for this channel — the highest voucher it has
-  // verified, written through wrappedStore independently of routedock's
-  // record. It is the only floor a handler with no record can read.
-  const cumulativeKey = `stellar:channel:cumulative:${sessionPricing.channelFactory}`
   // The last voucher mppx actually verified — amount, its signature, and the
   // payer it named. Only `commit` (called after a successful verify) may set
   // this; nothing derived from an unverified header may reach it.
@@ -581,9 +660,14 @@ function createMppSessionHandlerState(
   let voucherCount = 0
   let sessionOpened = false
   let orphanFlagged = false
+  // Why `orphanFlagged` was set, reported back on the resume signal.
+  let orphanFlagReason: 'connection-closed' | 'idle-timeout' = 'idle-timeout'
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let settledCleanly = false
   let abortListenerArmed = false
+  // The settlement this handler already broadcast, kept across the DELETE
+  // reset so a retried close replays the same hash instead of closing twice (#819).
+  let closedRecord: { closeTxHash: string; amount: bigint; closedAt: number } | null = null
 
   function clearIdleTimer(): void {
     if (idleTimer) {
@@ -640,18 +724,27 @@ function createMppSessionHandlerState(
     return record
   }
 
-  // mppx's cumulative amount for this channel, or null when there is no
-  // readable entry (no voucher verified yet, or the store read failed).
-  async function readStoredCumulative(): Promise<bigint | null> {
+  // The settlement this handler already broadcast, read back so a repeated
+  // DELETE replays it instead of closing the channel a second time (#819).
+  async function loadClosedRecord(): Promise<{ closeTxHash: string; amount: bigint; closedAt: number } | null> {
+    if (closedRecord) return closedRecord
     try {
-      // Same shape check as MppSessionHandler's isVoucherStoreValue, inlined so
-      // this module doesn't load MppSessionHandler's runtime imports.
-      const raw = (await innerStore.get(cumulativeKey)) as { amount?: unknown } | null | undefined
-      const amount = typeof raw === 'object' && raw !== null ? raw.amount : undefined
-      return typeof amount === 'string' && /^\d+$/.test(amount) ? BigInt(amount) : null
+      const stored = (await innerStore.get(closeRecordKey)) as
+        | { closeTxHash?: unknown; amount?: unknown; closedAt?: unknown }
+        | undefined
+      if (!stored || typeof stored.closeTxHash !== 'string' || typeof stored.amount !== 'string') {
+        return null
+      }
+      closedRecord = {
+        closeTxHash: stored.closeTxHash,
+        amount: BigInt(stored.amount),
+        closedAt: typeof stored.closedAt === 'number' ? stored.closedAt : 0,
+      }
     } catch {
+      // Unreadable close record: treat as not closed rather than failing the DELETE.
       return null
     }
+    return closedRecord
   }
 
   // Flag an open-but-unsettled session for the reconciler. Idempotent.
@@ -659,6 +752,7 @@ function createMppSessionHandlerState(
     await loadPersistedRecord()
     if (!sessionOpened || settledCleanly || orphanFlagged) return
     orphanFlagged = true
+    orphanFlagReason = reason
     abortListenerArmed = false
     clearIdleTimer()
 
@@ -713,6 +807,12 @@ function createMppSessionHandlerState(
 
     voucherCount++
     // Voucher activity — this session is alive again.
+    //
+    // A verified voucher on a flagged session means the agent came back: clear
+    // the flag and tell the app to take the row out of `closing` before the
+    // reconciler settles a live channel on-chain (#811).
+    const wasOrphaned = orphanFlagged
+    const resumeReason = orphanFlagReason
     settledCleanly = false
     orphanFlagged = false
     armIdleTimer()
@@ -727,6 +827,20 @@ function createMppSessionHandlerState(
       voucherCount,
       sessionOpened: true,
     })
+
+    if (wasOrphaned && opts.onSessionResumed) {
+      try {
+        await opts.onSessionResumed(sessionPricing.channelFactory, {
+          cumulativeAmount: (Number(record.amount) / 1e7).toFixed(7),
+          lastSignature: record.signature,
+          voucherCount,
+          reason: resumeReason,
+        })
+      } catch (err) {
+        logger('error', '[mpp-session] onSessionResumed handler failed', { error: err })
+        opts.onCallbackError?.(err, 'onSessionResumed')
+      }
+    }
 
     if (!wasOpened) {
       if (opts.onSessionOpen) {
@@ -772,6 +886,7 @@ function createMppSessionHandlerState(
 
     async handleDelete(c: DeleteContext): Promise<Response> {
       await loadPersistedRecord()
+      const priorClose = await loadClosedRecord()
       let body: { amount?: string; signature?: string } | undefined
       try {
         body = await c.req.json() as { amount?: string; signature?: string }
@@ -780,38 +895,61 @@ function createMppSessionHandlerState(
       }
 
       const bodyAmount = body?.amount ? BigInt(body.amount) : 0n
-      const recordAmount = record?.amount ?? 0n
-      let closeAmount: bigint
-      let closeSig: string
-      if (bodyAmount > recordAmount) {
-        closeAmount = bodyAmount
-        closeSig = body?.signature ?? record?.signature ?? ''
-      } else {
-        closeAmount = recordAmount
-        // Prefer the provider's own verified-voucher signature. Fall back to
-        // the client's only when it signs the same amount and the provider
-        // never verified one — otherwise a close for a genuinely tracked
-        // amount no-ops and the session is never flagged for recovery.
-        closeSig =
-          record?.signature ||
-          (bodyAmount === recordAmount ? body?.signature ?? '' : '')
+
+      // Already settled: a retried DELETE carries the same body amount against
+      // a record the first close reset to zero. Replay the recorded hash
+      // instead of closing the channel again (#819).
+      if (priorClose && bodyAmount <= priorClose.amount) {
+        settledCleanly = true
+        sessionOpened = false
+        voucherCount = 0
+        orphanFlagged = false
+        record = null
+        abortListenerArmed = false
+        clearIdleTimer()
+        await innerStore.delete(voucherRecordKey)
+        return c.json({ closeTxHash: priorClose.closeTxHash, alreadyClosed: true })
       }
 
-      if (closeAmount > 0n && closeSig) {
-        // Floor: a DELETE close must never broadcast below the highest voucher
-        // mppx verified for this channel. The routedock record normally covers
-        // this, but a rebuilt instance with no record (a session opened before
-        // the record existed, or a failed record write) has nothing else to
-        // compare against. The entry is read only — it belongs to mppx.
-        const storedCumulative = await readStoredCumulative()
-        if (storedCumulative !== null && closeAmount < storedCumulative) {
-          return c.json(
-            {
-              closeTxHash: null,
-              error: 'close amount below the highest verified voucher',
-            },
-            409,
-          )
+      const storedCumulative = await readStoredCumulative(innerStore, sessionPricing.channelFactory)
+      const decision = resolveSessionDelete({ record, storedCumulative, body })
+
+      if (decision.action === 'conflict') {
+        return c.json({ closeTxHash: null, error: decision.error }, 409)
+      }
+
+      if (decision.action === 'close') {
+        const closeAmount = decision.amount
+        const closeSig = decision.signature
+
+        let closeTxHash: string
+        try {
+          closeTxHash = await channelClose({
+            channel: sessionPricing.channelFactory,
+            amount: closeAmount,
+            signature: hexToBytes(closeSig),
+            feePayer: channelAuthorizer(payeeKeypair),
+            network: networkId,
+          })
+        } catch (err) {
+          if (isChannelAlreadyClosed(err)) {
+            // Closed on-chain but this handler holds no settlement hash for it
+            // (evicted before the close landed). Terminal, not retryable:
+            // answer 409 so the client stops instead of polling a 500 (#819).
+            settledCleanly = true
+            sessionOpened = false
+            voucherCount = 0
+            orphanFlagged = false
+            record = null
+            abortListenerArmed = false
+            clearIdleTimer()
+            await innerStore.delete(voucherRecordKey)
+            return c.json(
+              { error: 'channel_closed', message: 'channel is already closed on-chain' },
+              409,
+            )
+          }
+          throw err
         }
 
         // The close is submitted from the payee account: queue it with the
@@ -825,6 +963,18 @@ function createMppSessionHandlerState(
             network: networkId,
           }),
         )
+        // Remember the settlement before responding, so a DELETE arriving
+        // right behind this one replays it instead of re-closing.
+        closedRecord = { closeTxHash, amount: closeAmount, closedAt: Date.now() }
+        try {
+          await innerStore.put(closeRecordKey, {
+            closeTxHash,
+            amount: closeAmount.toString(),
+            closedAt: closedRecord.closedAt,
+          })
+        } catch (err) {
+          logger('error', '[mpp-session] failed to persist the close record', { error: err })
+        }
 
         // Clean close — suppress any orphan flagging for this session. Only
         // after the close broadcast succeeded: if channelClose throws, the
@@ -872,7 +1022,6 @@ function createMppSessionHandlerState(
         orphanFlagged = false
         record = null
         await innerStore.delete(voucherRecordKey)
-        abortListenerArmed = false
 
         return c.json({ closeTxHash })
       }
@@ -880,19 +1029,59 @@ function createMppSessionHandlerState(
       return c.json({ closeTxHash: null, message: 'no vouchers received' })
     },
 
-    armAbortGuard(c: SignalContext): void {
+    armAbortGuard(c: SignalContext): AbortGuard {
       // Payment verified. The Workers/edge runtime exposes connection teardown
       // via the request's AbortSignal — use it (in place of Node's
-      // `req.on('close')`) so a client crash mid-session flags the channel for
+      // `res.on('close')`) so a client crash mid-session flags the channel for
       // the reconciler instead of leaking state.
+      //
+      // Every voucher is its own request, so each one gets its own listener,
+      // removed once its response has finished. Only an abort that cuts off an
+      // in-flight response may flag the session.
       const signal = c.req.raw.signal
-      if (signal && !abortListenerArmed) {
-        abortListenerArmed = true
-        signal.addEventListener(
-          'abort',
-          () => { void flagOrphan('connection-closed') },
-          { once: true },
-        )
+      if (!signal) return { trackResponse: () => {}, detach: () => {} }
+      const outgoing = nodeOutgoing(c.env)
+
+      function detach(): void {
+        signal!.removeEventListener('abort', onAbort)
+        outgoing?.off('finish', detach)
+      }
+      function onAbort(): void {
+        detach()
+        // Same check as the Express/Fastify adapters: a fully written response
+        // was not cut off.
+        if (outgoing?.writableFinished) return
+        void flagOrphan('connection-closed')
+      }
+
+      // An already-aborted signal never fires again (the client dropped while
+      // the voucher was being verified).
+      if (signal.aborted) {
+        onAbort()
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true })
+        outgoing?.once('finish', detach)
+      }
+
+      return {
+        detach,
+        trackResponse(ctx) {
+          // On Node the 'finish' event above is authoritative.
+          if (outgoing) return
+          const res = ctx.res
+          // A 101 is the mpp-session-ws upgrade handshake: keep the guard armed
+          // for the life of the connection, as on main.
+          if (res.status === 101) return
+          // Nothing left to send. Hono discards a HEAD body without reading it.
+          if (!res.body || c.req.raw.method === 'HEAD') {
+            detach()
+            return
+          }
+          // A body someone else already locked cannot be wrapped.
+          if (res.body.locked) return
+          // Elsewhere the only completion signal is the body being consumed.
+          ctx.res = new Response(trackBody(res.body, detach), res)
+        },
       }
     },
   }
@@ -906,6 +1095,7 @@ function createMppSessionHonoHandler(
   const sessionPricing = opts.pricing[config.mode]!
   const logger = resolveLogger(opts.logger)
   return async (c, next) => {
+    let guard: AbortGuard | undefined
     try {
       if (c.req.method === 'DELETE') {
         // `await` so a rejected close is caught below rather than escaping.
@@ -934,7 +1124,7 @@ function createMppSessionHonoHandler(
         return new Response(await challenge.text(), { status: 402, headers })
       }
 
-      state.armAbortGuard(c as unknown as SignalContext)
+      guard = state.armAbortGuard(c as unknown as SignalContext)
 
       // mpp-session-ws: the verified request is a WebSocket handshake, so hand
       // control to the app's upgrade route (it checks MPP_SESSION_WS_VERIFIED)
@@ -942,11 +1132,15 @@ function createMppSessionHonoHandler(
       if (config.mode === 'mpp-session-ws' && isWebSocketUpgradeRequest(c)) {
         c.set(MPP_SESSION_WS_VERIFIED, true)
         await next()
+        guard.trackResponse(c)
         return
       }
 
       await next()
+      guard.trackResponse(c)
     } catch (err) {
+      // A server-side failure is not a client disconnect.
+      guard?.detach()
       if (err instanceof RouteDockManifestError) {
         throw err
       }
@@ -979,7 +1173,7 @@ function isWebSocketUpgradeRequest(c: {
  * ```ts
  * import { routedockHono } from '@routedock/routedock/provider/hono'
  *
- * app.use('/price', routedockHono({
+ * app.use('*', routedockHono({
  *   modes: ['x402', 'mpp-charge'],
  *   pricing: { x402: '0.001', 'mpp-charge': '0.0008' },
  *   ...
@@ -1060,6 +1254,8 @@ export {
 export {
   reconcileAbandonedSessions,
   runStartupReconciliation,
+  type ClosedChannelObservation,
+  type ClosedChannelReader,
   type SessionReconcilerOptions,
   type ReconciliationStats,
 } from './SessionReconciler.js'

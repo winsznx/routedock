@@ -57,9 +57,9 @@ export function DashboardMetrics({ initialStats }: DashboardMetricsProps) {
         live
       />
       <MetricCard
-        label="Total Settled (USDC)"
+        label="Confirmed Settled (USDC)"
         value={`$${metrics.totalSettled.toFixed(4)}`}
-        sublabel="closed sessions"
+        sublabel="closed with settlement tx"
       />
       {lastSettlement ? (
         <MetricCard

@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express'
+import { Keypair } from '@stellar/stellar-sdk'
 import { ExactStellarScheme as ExactStellarServerScheme } from '@x402/stellar/exact/server'
 import { HTTPFacilitatorClient, x402ResourceServer } from '@x402/core/server'
 import {
@@ -23,6 +24,7 @@ import {
 } from './SeenTxStore.js'
 import { readSettleResult } from '../internal/settleResult.js'
 import { createLocalX402Settler, type LocalSettlementRetry } from './internal/x402LocalSettlement.js'
+import { createLocalFacilitator } from './internal/localFacilitator.js'
 
 type Network = 'testnet' | 'mainnet'
 
@@ -78,6 +80,10 @@ export function createX402Handler(opts: X402HandlerOptions): RequestHandler {
       : [opts.payeeSecretKey],
     opts.settlementRetry,
   )
+  // Mainnet with facilitatorApiKey: OZ hosted facilitator via x402ResourceServer.
+  // Otherwise: the local facilitator, shared with the Hono adapter, which also
+  // accepts agent-vault (C...) payers (#831).
+  const localFacilitator = createLocalFacilitator([signer])
 
   let ozServer: x402ResourceServer | null = null
   if (useOzFacilitator) {

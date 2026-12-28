@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import path from 'node:path'
 import os from 'node:os'
+import { Keypair } from '@stellar/stellar-sdk'
 import {
+  parseAgentVaultConfig,
   parseEnv,
   validateStellarNetwork,
   SERVER_NAME,
@@ -195,5 +197,61 @@ describe('parseEnv', () => {
     assert.strictEqual(config.spendStorePath, '/tmp/test-spend.json')
     assert.strictEqual(config.supabaseUrl, 'https://test.supabase.co')
     assert.strictEqual(config.supabaseKey, 'anon-key')
+  })
+})
+
+describe('parseAgentVaultConfig (#814)', () => {
+  const vaultContract = 'CAX5IDLC2XHGQSEA2YN3LPLZ7EXLMRXYX3HFJGKFXS6B7OQXBKWO44LT'
+
+  it('returns undefined when neither vault variable is set', () => {
+    assert.equal(parseAgentVaultConfig({}), undefined)
+  })
+
+  it('builds agent-vault custody when both variables are set', () => {
+    const agentSecret = Keypair.random().secret()
+    const vault = parseAgentVaultConfig({
+      ROUTEDOCK_VAULT_CONTRACT: ` ${vaultContract} `,
+      ROUTEDOCK_AGENT_SECRET: `${agentSecret} `,
+    })
+    assert.deepEqual(vault, { mode: 'agent-vault', vaultContract, agentSecret })
+  })
+
+  it('refuses a vault contract without an agent secret', () => {
+    assert.throws(
+      () => parseAgentVaultConfig({ ROUTEDOCK_VAULT_CONTRACT: vaultContract }),
+      /must be set together/,
+    )
+  })
+
+  it('refuses an agent secret without a vault contract', () => {
+    assert.throws(
+      () => parseAgentVaultConfig({ ROUTEDOCK_AGENT_SECRET: Keypair.random().secret() }),
+      /must be set together/,
+    )
+  })
+
+  it('rejects a vault address that is not a contract strkey', () => {
+    assert.throws(
+      () =>
+        parseAgentVaultConfig({
+          ROUTEDOCK_VAULT_CONTRACT: Keypair.random().publicKey(),
+          ROUTEDOCK_AGENT_SECRET: Keypair.random().secret(),
+        }),
+      /expected a Soroban contract address/,
+    )
+  })
+
+  it('rejects a malformed agent secret without echoing it', () => {
+    assert.throws(
+      () =>
+        parseAgentVaultConfig({
+          ROUTEDOCK_VAULT_CONTRACT: vaultContract,
+          ROUTEDOCK_AGENT_SECRET: 'not-a-secret',
+        }),
+      (error: unknown) =>
+        error instanceof Error &&
+        /expected a Stellar secret key/.test(error.message) &&
+        !error.message.includes('not-a-secret'),
+    )
   })
 })

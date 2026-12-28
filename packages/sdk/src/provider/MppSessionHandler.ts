@@ -1,7 +1,7 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express'
 import { Keypair } from '@stellar/stellar-sdk'
 import { stellar, close as channelClose, Store } from '@stellar/mpp/channel/server'
-import { Mppx, Request as MppxRequest } from 'mppx/server'
+import { Mppx } from 'mppx/server'
 import { Store as MppxStore } from 'mppx'
 import type { RouteDockManifest } from '../types.js'
 import { recordSessionSettlement } from './internal/vaultSettlement.js'
@@ -21,6 +21,13 @@ import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { hexToBytes } from '../internal/encoding.js'
 import { withAccount } from './internal/accountQueue.js'
 import { queueChannelSubmissions } from './internal/channelSubmissions.js'
+import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
+import { readJsonBodyOnce, toBodylessFetchRequest } from './internal/nodeFetchRequest.js'
+import {
+  readStoredCumulative,
+  resolveSessionDelete,
+  voucherRecordKey as buildVoucherRecordKey,
+} from './internal/sessionClose.js'
 
 /** Store shape extended with optional atomic update operation. */
 export type ChannelStore = MppxStore.Store & {
@@ -49,6 +56,20 @@ interface VerifiedVoucherRecord {
   payer: string | null
 }
 
+/**
+ * The settlement a DELETE close produced, kept so a retried close can be
+ * answered without a second on-chain close (#819). A retried DELETE carries
+ * the same body amount against a record the successful close already reset to
+ * zero, which used to re-run `channelClose` and surface the contract's
+ * already-closed rejection as a 500.
+ */
+interface ClosedSessionRecord {
+  closeTxHash: string
+  /** Cumulative amount that was settled on-chain, in stroops. */
+  amount: bigint
+  closedAt: number
+}
+
 type Network = 'testnet' | 'mainnet'
 
 const MPP_NETWORK: Record<Network, 'stellar:testnet' | 'stellar:pubnet'> = {
@@ -71,6 +92,23 @@ export interface OrphanedSessionInfo {
   reason: OrphanReason
 }
 
+/**
+ * State of a session that was flagged orphaned and then served another
+ * verified voucher. Same shape as `OrphanedSessionInfo`, except the amounts
+ * describe the voucher that resumed the session and `reason` is what had
+ * flagged it before it came back.
+ */
+export interface SessionResumedInfo {
+  /** Cumulative amount of the voucher that resumed the session (7 dp). */
+  cumulativeAmount: string
+  /** Hex-encoded signature of that voucher. */
+  lastSignature: string
+  /** Vouchers received so far, including the one that resumed the session. */
+  voucherCount: number
+  /** What flagged the session orphaned before it resumed. */
+  reason: OrphanReason
+}
+
 export interface MppSessionHandlerOptions {
   payeeSecretKey: string
   network: Network
@@ -79,6 +117,12 @@ export interface MppSessionHandlerOptions {
   assetContract?: string
   manifest: RouteDockManifest
   commitmentPublicKey: string
+  /**
+   * Persistent store backing mpp-session channel state and handler state.
+   * Defaults to an in-memory store per handler; supply a durable store so
+   * verified voucher state survives restarts and is shared across instances.
+   */
+  sessionStore?: Store.Store | undefined
   onSettled?: (txHash: string, totalPaid: string, mode: string, payer: string | null) => Promise<void>
   onSessionOpen?: (channelId: string, payer: string | null) => Promise<void>
   onVoucher?: (channelId: string, voucherIndex: number, cumulativeAmount: string, signature: string) => Promise<void>
@@ -89,6 +133,14 @@ export interface MppSessionHandlerOptions {
    * SessionReconciler can settle it with the latest signed voucher.
    */
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  /**
+   * Called once when a session that was flagged orphaned serves another
+   * verified voucher, i.e. the agent came back. Move the persisted row out of
+   * `closing` and back to `open` here so the SessionReconciler stops treating
+   * the still-live session as abandoned. Fires before `onVoucher` for that
+   * voucher.
+   */
+  onSessionResumed?: (channelId: string, info: SessionResumedInfo) => Promise<void>
   /**
    * Flag the session orphaned after this many milliseconds with no voucher
    * activity. Disabled when unset.
@@ -110,9 +162,13 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
   const rateHuman = opts.rate
   const payeeKeypair = Keypair.fromSecret(opts.payeeSecretKey)
   const logger = resolveLogger(opts.logger)
-  const voucherRecordKey = `routedock:session:voucher:${opts.channelFactory}`
+  const voucherRecordKey = buildVoucherRecordKey(opts.channelFactory)
+  // Kept after a clean close, and deliberately NOT cleared by the DELETE
+  // reset, so a retried close can be answered from the settlement this handler
+  // already broadcast instead of closing the channel twice (#819).
+  const closeRecordKey = `routedock:session:close:${opts.channelFactory}`
 
-  const innerStore = Store.memory()
+  const innerStore = opts.sessionStore ?? Store.memory()
 
   // The last voucher mppx actually verified — amount, its signature, and the
   // payer it named. Only `commit` (called after a successful verify) may set
@@ -121,10 +177,15 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
   let voucherCount = 0
   let sessionOpened = false
   let orphanFlagged = false
+  // Why `orphanFlagged` was set, reported back on the resume signal.
+  let orphanFlagReason: OrphanReason = 'idle-timeout'
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   // Set once a session is settled via DELETE so teardown handlers don't
   // re-flag an already-closed session as orphaned.
   let settledCleanly = false
+  // The settlement this handler already broadcast, kept across the DELETE reset
+  // so a retried close replays the same hash instead of closing twice (#819).
+  let closedRecord: ClosedSessionRecord | null = null
 
   function clearIdleTimer(): void {
     if (idleTimer) {
@@ -143,16 +204,11 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     if (typeof idleTimer.unref === 'function') idleTimer.unref()
   }
 
-  // Unlike the Hono adapter, `innerStore` here is always a fresh
-  // `Store.memory()` created inside this closure (there is no
-  // `sessionStore` option to inject an externally-owned store) — so it does
-  // NOT survive this handler being evicted and recreated; `record` and
-  // `innerStore` are lost together. This re-read only protects against
-  // `record` and `innerStore` disagreeing within a single handler's
-  // lifetime, which the current code never lets happen (both are cleared
-  // together on DELETE) — kept for parity with the Hono adapter and as a
-  // defensive read against future changes, not as a claim that it survives
-  // eviction. Never overwrites an in-memory record that is already set.
+  // `record` lives only in this handler instance's memory. A restarted or
+  // rebuilt handler (or a different instance sharing the configured
+  // `sessionStore`) loses it even though `commit` persisted it — so any path
+  // that reads `record` must first try to reload it from the store. Never
+  // overwrites an in-memory record that is already set.
   async function loadPersistedRecord(): Promise<VerifiedVoucherRecord | null> {
     if (record) return record
     try {
@@ -184,12 +240,36 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     return record
   }
 
+  // The settlement this handler already broadcast, read back so a repeated
+  // DELETE replays it instead of closing the channel a second time (#819).
+  async function loadClosedRecord(): Promise<ClosedSessionRecord | null> {
+    if (closedRecord) return closedRecord
+    try {
+      const stored = (await innerStore.get(closeRecordKey)) as
+        | { closeTxHash?: unknown; amount?: unknown; closedAt?: unknown }
+        | undefined
+      if (!stored || typeof stored.closeTxHash !== 'string' || typeof stored.amount !== 'string') {
+        return null
+      }
+      closedRecord = {
+        closeTxHash: stored.closeTxHash,
+        amount: BigInt(stored.amount),
+        closedAt: typeof stored.closedAt === 'number' ? stored.closedAt : 0,
+      }
+    } catch {
+      // Unreadable close record: treat as not closed rather than failing the DELETE.
+      return null
+    }
+    return closedRecord
+  }
+
   // Flag an open-but-unsettled session for the reconciler. Idempotent: a
   // session that was cleanly settled or already flagged is left untouched.
   async function flagOrphan(reason: OrphanReason): Promise<void> {
     await loadPersistedRecord()
     if (!sessionOpened || settledCleanly || orphanFlagged) return
     orphanFlagged = true
+    orphanFlagReason = reason
     clearIdleTimer()
 
     const cumulativeAmount = record ? (Number(record.amount) / 1e7).toFixed(7) : '0.0000000'
@@ -242,6 +322,11 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     record = { amount, signature: payload.signature, payer }
 
     voucherCount++
+    // A verified voucher on a flagged session means the agent is back: the
+    // session is live again, so clear the flag and tell the app to take the
+    // row out of `closing` before the reconciler settles it on-chain (#811).
+    const wasOrphaned = orphanFlagged
+    const resumeReason = orphanFlagReason
     settledCleanly = false
     orphanFlagged = false
     armIdleTimer()
@@ -256,6 +341,20 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
       voucherCount,
       sessionOpened: true,
     })
+
+    if (wasOrphaned && opts.onSessionResumed) {
+      try {
+        await opts.onSessionResumed(opts.channelFactory, {
+          cumulativeAmount: (Number(record.amount) / 1e7).toFixed(7),
+          lastSignature: record.signature,
+          voucherCount,
+          reason: resumeReason,
+        })
+      } catch (err) {
+        logger('error', '[mpp-session] onSessionResumed handler failed', { error: err })
+        opts.onCallbackError?.(err, 'onSessionResumed')
+      }
+    }
 
     if (!wasOpened) {
       if (opts.onSessionOpen) {
@@ -299,26 +398,44 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     try {
       if (req.method === 'DELETE') {
         await loadPersistedRecord()
-        const body = req.body as { amount?: string; signature?: string } | undefined
+        const priorClose = await loadClosedRecord()
+        const body = (await readJsonBodyOnce(req)) as { amount?: string; signature?: string } | undefined
         const bodyAmount = body?.amount ? BigInt(body.amount) : 0n
-        const recordAmount = record?.amount ?? 0n
-        let closeAmount: bigint
-        let closeSig: string
-        if (bodyAmount > recordAmount) {
-          closeAmount = bodyAmount
-          closeSig = body?.signature ?? record?.signature ?? ''
-        } else {
-          closeAmount = recordAmount
-          closeSig = record?.signature ?? ''
+
+        // Already settled: a retried DELETE carries the same body amount
+        // against a record the first close reset to zero. Replay the recorded
+        // hash instead of closing the channel again (#819).
+        if (priorClose && bodyAmount <= priorClose.amount) {
+          res.json({ closeTxHash: priorClose.closeTxHash, alreadyClosed: true })
+          settledCleanly = true
+          sessionOpened = false
+          voucherCount = 0
+          orphanFlagged = false
+          record = null
+          clearIdleTimer()
+          return
         }
 
-        if (closeAmount > 0n && closeSig) {
+        const storedCumulative = await readStoredCumulative(innerStore, opts.channelFactory)
+        const decision = resolveSessionDelete({ record, storedCumulative, body })
+
+        if (decision.action === 'conflict') {
+          res.status(409).json({ closeTxHash: null, error: decision.error })
+          return
+        }
+
+        if (decision.action === 'close') {
+          const closeAmount = decision.amount
+          const closeSig = decision.signature
           const closePayer = record?.payer ?? null
           const vouchersClosed = voucherCount
           // The close is submitted from the payee account: queue it with the
           // other settlements from that account (#834).
           const closeTxHash = await withAccount(opts.network, payeeKeypair.publicKey(), () =>
             channelClose({
+          let closeTxHash: string
+          try {
+            closeTxHash = await channelClose({
               channel: opts.channelFactory,
               amount: closeAmount,
               signature: hexToBytes(closeSig),
@@ -326,6 +443,40 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
               network: networkId,
             }),
           )
+            })
+          } catch (err) {
+            if (isChannelAlreadyClosed(err)) {
+              // Closed on-chain but this handler holds no settlement hash for
+              // it (evicted before the close landed). Terminal, not retryable:
+              // answer 409 so the client stops instead of polling a 500 (#819).
+              clearIdleTimer()
+              settledCleanly = true
+              sessionOpened = false
+              voucherCount = 0
+              orphanFlagged = false
+              record = null
+              await innerStore.delete(voucherRecordKey)
+              res.status(409).json({
+                error: 'channel_closed',
+                message: 'channel is already closed on-chain',
+              })
+              return
+            }
+            throw err
+          }
+
+          // Remember the settlement before responding, so a DELETE arriving
+          // right behind this one replays it instead of re-closing.
+          closedRecord = { closeTxHash, amount: closeAmount, closedAt: Date.now() }
+          try {
+            await innerStore.put(closeRecordKey, {
+              closeTxHash,
+              amount: closeAmount.toString(),
+              closedAt: closedRecord.closedAt,
+            })
+          } catch (err) {
+            logger('error', '[mpp-session] failed to persist the close record', { error: err })
+          }
 
           // Clean close — suppress any orphan flagging for this session.
           settledCleanly = true
@@ -377,7 +528,8 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
         return
       }
 
-      const fetchReq = MppxRequest.fromNodeListener(req, res)
+      // Never hand mppx the live body stream: the route's parser still needs it.
+      const fetchReq = toBodylessFetchRequest(req, res)
 
       const result = await (mppx as unknown as {
         channel: (o: { amount: string; description?: string }) =>

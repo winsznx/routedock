@@ -23,6 +23,8 @@ const CHANNEL_CONTRACT = 'CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUC
 type WrappedStore = { put: (key: string, value: unknown) => Promise<void> }
 let capturedStore: WrappedStore | null = null
 let settleCalls: Array<{ txHash: string; mode: string }> = []
+let closeCalls = 0
+let closeError: Error | null = null
 
 mock.module('@stellar/mpp/channel/server', {
   namedExports: {
@@ -45,8 +47,12 @@ mock.module('@stellar/mpp/channel/server', {
         }
       },
     },
-    // Channel close broadcast succeeds in these tests.
-    close: async () => 'CLOSE_TX_HASH',
+    // Channel close broadcast succeeds in these tests unless a test sets closeError.
+    close: async () => {
+      closeCalls++
+      if (closeError) throw closeError
+      return 'CLOSE_TX_HASH'
+    },
     // mppChannel: capture the wrapped store so tests can feed vouchers in.
     stellar: (opts: { store: unknown }) => {
       capturedStore = opts.store as WrappedStore
@@ -209,6 +215,56 @@ describe('routedockHono — mpp-session-ws', () => {
     assert.equal(body.closeTxHash, 'CLOSE_TX_HASH')
     assert.equal(settleCalls.length, 1)
     assert.equal(settleCalls[0]!.mode, 'mpp-session-ws')
+  })
+
+  it('replays a settled close on a repeated DELETE and fires onSettled once', async () => {
+    settleCalls = []
+    closeCalls = 0
+    closeError = null
+    const app = makeApp()
+    await capturedStore!.put(`stellar:channel:cumulative:${CHANNEL_CONTRACT}`, { amount: '1000' })
+
+    const del = () => app.request('/stream/orderbook', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ amount: '1000', signature: 'ab'.repeat(64) }),
+    })
+
+    const first = await del()
+    assert.equal(first.status, 200)
+    const firstBody = (await first.json()) as { closeTxHash: string }
+    const second = await del()
+    assert.equal(second.status, 200)
+    const secondBody = (await second.json()) as { closeTxHash: string; alreadyClosed?: boolean }
+
+    assert.equal(firstBody.closeTxHash, 'CLOSE_TX_HASH')
+    assert.equal(secondBody.closeTxHash, 'CLOSE_TX_HASH')
+    assert.equal(secondBody.alreadyClosed, true)
+    assert.equal(closeCalls, 1, 'channelClose must run once for both DELETEs')
+    assert.equal(settleCalls.length, 1, 'onSettled must fire once')
+  })
+
+  it('answers 409 when the channel was closed externally', async () => {
+    settleCalls = []
+    closeCalls = 0
+    closeError = new Error('channel has been closed')
+    try {
+      const app = makeApp()
+      await capturedStore!.put(`stellar:channel:cumulative:${CHANNEL_CONTRACT}`, { amount: '1000' })
+
+      const res = await app.request('/stream/orderbook', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ amount: '1000', signature: 'ab'.repeat(64) }),
+      })
+      assert.equal(res.status, 409)
+      const body = (await res.json()) as { error: string }
+      assert.equal(body.error, 'channel_closed')
+      assert.equal(closeCalls, 1)
+      assert.equal(settleCalls.length, 0, 'onSettled must not fire for an external close')
+    } finally {
+      closeError = null
+    }
   })
 
   it('throws when mpp-session-ws is enabled without commitmentPublicKey', () => {

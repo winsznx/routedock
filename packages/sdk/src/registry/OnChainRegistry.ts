@@ -25,6 +25,26 @@ function tryDecodeBase64(value: string): string {
   return value
 }
 
+export interface OnChainAccountError {
+  account: string
+  reason: string
+  timedOut: boolean
+}
+
+export interface OnChainListResult {
+  providers: OnChainProviderInfo[]
+  errors: OnChainAccountError[]
+}
+
+function isAccountNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const record = err as { name?: unknown; message?: unknown; response?: { status?: unknown } }
+  if (record.name === 'NotFoundError') return true
+  if (record.response?.status === 404) return true
+  if (typeof record.message === 'string' && /\bnot found\b/i.test(record.message)) return true
+  return false
+}
+
 export class OnChainRegistry {
   private readonly horizon: Horizon.Server
   private readonly knownAccounts: string[]
@@ -41,6 +61,10 @@ export class OnChainRegistry {
     })
     this.knownAccounts = options.knownAccounts
     this.timeoutMs = options.timeoutMs ?? 10_000
+  }
+
+  get accountCount(): number {
+    return this.knownAccounts.length
   }
 
   /**
@@ -65,7 +89,7 @@ export class OnChainRegistry {
     })
   }
 
-  async listProviders(): Promise<OnChainProviderInfo[]> {
+  async listProvidersWithStatus(): Promise<OnChainListResult> {
     // Load all accounts concurrently so the worst case is one `timeoutMs`, not
     // `knownAccounts.length * timeoutMs`. allSettled preserves input order, so
     // results come back in `knownAccounts` order regardless of completion order.
@@ -73,14 +97,27 @@ export class OnChainRegistry {
       this.knownAccounts.map((accountId) => this.loadAccountWithTimeout(accountId)),
     )
 
-    const results: OnChainProviderInfo[] = []
+    const providers: OnChainProviderInfo[] = []
+    const errors: OnChainAccountError[] = []
 
     for (let i = 0; i < settled.length; i++) {
       const outcome = settled[i]!
-      // skip accounts that fail to load or time out — they may not exist yet
-      if (outcome.status !== 'fulfilled') continue
-
       const accountId = this.knownAccounts[i]!
+      if (outcome.status !== 'fulfilled') {
+        // Missing accounts (404 / NotFoundError) legitimately have no on-chain entry yet;
+        // timeouts and other Horizon failures mean we could not verify the account.
+        if (!isAccountNotFoundError(outcome.reason)) {
+          const reason =
+            outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)
+          errors.push({
+            account: accountId,
+            reason,
+            timedOut: reason.includes('timed out'),
+          })
+        }
+        continue
+      }
+
       const account = outcome.value
 
       const dataEntries = account.data_attr as Record<string, string> | undefined
@@ -105,9 +142,14 @@ export class OnChainRegistry {
         }
       }
 
-      results.push({ account: accountId, endpoint, tags })
+      providers.push({ account: accountId, endpoint, tags })
     }
 
-    return results
+    return { providers, errors }
+  }
+
+  async listProviders(): Promise<OnChainProviderInfo[]> {
+    const { providers } = await this.listProvidersWithStatus()
+    return providers
   }
 }

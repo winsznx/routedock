@@ -392,17 +392,14 @@ describe('MppSessionClient — challenge guard baseline store', () => {
     assert.equal(credentialContexts.length, 0)
   })
 
-  it('rejects a corrupt stored baseline instead of silently resetting it', async () => {
+  it('rejects a corrupt stored baseline at open time instead of silently resetting it', async () => {
     const store = Store.memory()
     await store.put(STORE_KEY, { amount: '1.5' })
     reset([{ amount: '1000', cumulativeAmount: '0' }])
-    const handle = await openHandle({ store })
 
-    const err = await nextError(handle)
-
-    assert.ok(
-      isChannelStateError(/Stored cumulative/)(err),
-      `expected a corrupt-store rejection, got ${String(err)}`,
+    await assert.rejects(
+      () => openHandle({ store }),
+      isChannelStateError(/Stored cumulative/),
     )
   })
 

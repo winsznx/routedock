@@ -272,7 +272,7 @@ describe('OnChainRegistry.listProviders — timeout', () => {
 function makeSupabaseMock(
   rows: object[] | null,
   error: object | null = null,
-  calls: { order?: string | undefined; limit?: number | undefined } = {},
+  calls: { order?: string | undefined; limit?: number | undefined; ilike?: { column: string; pattern: string } | undefined } = {},
   throws?: Error,
 ) {
   return {
@@ -281,9 +281,51 @@ function makeSupabaseMock(
       return {
         // Mirrors the real query:
         // .select('*').eq('verified', true).eq('network', ...).order('registered_at').limit(n)
+        // and targeted origin queries (.ilike('base_url', ...))
         select: () => {
           let orderColumn: string | undefined
           let overlapTags: string[] | undefined
+          let ilikeFilter: { column: string; pattern: string } | undefined
+          let rowLimit: number | undefined
+
+          const execute = () => {
+            calls.order = orderColumn
+            calls.limit = rowLimit
+            calls.ilike = ilikeFilter
+            if (throws) return Promise.reject(throws)
+            const filtered = error
+              ? null
+              : rows
+                ? rows.filter((r) => {
+                    const rec = r as Record<string, unknown>
+                    const eqMatch = Object.entries(filters).every(
+                      ([column, value]) => rec[column] === value,
+                    )
+                    const tagMatch =
+                      !overlapTags ||
+                      ((r as { tags?: string[] }).tags ?? []).some((t) => overlapTags!.includes(t))
+                    const ilikeMatch =
+                      !ilikeFilter ||
+                      (() => {
+                        const raw = String(rec[ilikeFilter.column] ?? '').toLowerCase()
+                        const prefix = ilikeFilter.pattern.replace(/%$/, '').replace(/\\([%_\\])/g, '$1').toLowerCase()
+                        return ilikeFilter.pattern.endsWith('%') ? raw.startsWith(prefix) : raw === prefix
+                      })()
+                    return eqMatch && tagMatch && ilikeMatch
+                  })
+                : rows
+            const data =
+              filtered && orderColumn
+                ? [...filtered].sort((a, b) =>
+                    String((a as Record<string, unknown>)[orderColumn!]).localeCompare(
+                      String((b as Record<string, unknown>)[orderColumn!]),
+                    ),
+                  )
+                : filtered
+            const limited = data && rowLimit !== undefined ? data.slice(0, rowLimit) : data
+            return Promise.resolve({ data: limited, error })
+          }
+
           const query = {
             overlaps: (_column: string, values: string[]) => {
               overlapTags = values
@@ -293,36 +335,20 @@ function makeSupabaseMock(
               filters[column] = value
               return query
             },
+            ilike: (column: string, pattern: string) => {
+              ilikeFilter = { column, pattern }
+              return query
+            },
             order: (column: string) => {
               orderColumn = column
               return query
             },
             limit: (n: number) => {
-              calls.order = orderColumn
-              calls.limit = n
-              if (throws) return Promise.reject(throws)
-              const filtered = error
-                ? null
-                : rows
-                  ? rows.filter(
-                      (r) =>
-                        Object.entries(filters).every(
-                          ([column, value]) => (r as Record<string, unknown>)[column] === value,
-                        ) &&
-                        (!overlapTags ||
-                          ((r as { tags?: string[] }).tags ?? []).some((t) => overlapTags!.includes(t))),
-                    )
-                  : rows
-              const data =
-                filtered && orderColumn
-                  ? [...filtered].sort((a, b) =>
-                      String((a as Record<string, unknown>)[orderColumn!]).localeCompare(
-                        String((b as Record<string, unknown>)[orderColumn!]),
-                      ),
-                    )
-                  : filtered
-              return Promise.resolve({ data: data ? data.slice(0, n) : data, error })
+              rowLimit = n
+              return execute()
             },
+            then: (onFulfilled: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+              execute().then(onFulfilled, onRejected),
           }
           return query
         },
@@ -647,5 +673,125 @@ describe('ProviderRegistry.listProviders options', () => {
     const registry = new TestProviderRegistry(makeSupabaseMock(rows), noOnChain, undefined, { limit: 2 })
     const listed = await registry.listProviders({ tags: ['wanted'] })
     assert.deepEqual(listed.map((r) => r.name), ['c'])
+  })
+})
+
+describe('ProviderRegistry.findByOrigin & health (#823)', () => {
+  const row = (name: string, verified = true, extra: object = {}) => ({
+    id: name,
+    name,
+    description: null,
+    base_url: `https://${name}.example.com`,
+    modes: ['x402'],
+    tags: ['price'],
+    network: 'testnet',
+    payee: `G${name.toUpperCase()}`,
+    manifest: null,
+    verified,
+    registered_at: '2025-01-01T00:00:00Z',
+    last_seen_at: '2025-01-01T00:00:00Z',
+    ...extra,
+  })
+  const noOnChain = makeHorizonMock({ ACCT9: null })
+
+  it('returns unavailable and marks supabase degraded when Supabase returns { error }', async () => {
+    const registry = new TestProviderRegistry(
+      makeSupabaseMock(null, { message: 'connection refused' }),
+      noOnChain,
+    )
+    const res = await registry.findByOrigin('https://a.example.com/price')
+    assert.equal(res.status, 'unavailable')
+    if (res.status === 'unavailable') {
+      assert.match(res.reason, /connection refused/)
+    }
+    const health = registry.getHealth()
+    assert.equal(health.degraded, true)
+    assert.match(health.supabase, /^error: .*connection refused/)
+    assert.equal(health.onchain, 'ok')
+  })
+
+  it('binds from on-chain when Supabase errors if an on-chain account lists the origin', async () => {
+    const onChain = makeHorizonMock({
+      ACCT9: { routedock_endpoint: 'https://chain.example.com' },
+    })
+    const registry = new TestProviderRegistry(
+      makeSupabaseMock(null, { message: 'timeout' }),
+      onChain,
+    )
+    const res = await registry.findByOrigin('https://chain.example.com/data')
+    assert.equal(res.status, 'listed')
+    if (res.status === 'listed') {
+      assert.equal(res.record.payee, 'ACCT9')
+      assert.equal(res.record.source, 'onchain')
+    }
+    assert.equal(registry.getHealth().degraded, true)
+  })
+
+  it('finds a verified provider beyond the 100-row listProviders cap via origin query', async () => {
+    const calls: { order?: string | undefined; limit?: number | undefined; ilike?: { column: string; pattern: string } | undefined } = {}
+    const targetRow = row('row101', true)
+    const fakeSupabase = {
+      from: () => ({
+        select: () => {
+          let isTargeted = false
+          const q = {
+            eq: () => q,
+            overlaps: () => q,
+            ilike: (column: string, pattern: string) => {
+              calls.ilike = { column, pattern }
+              isTargeted = true
+              return q
+            },
+            order: () => q,
+            limit: () => Promise.resolve({ data: [], error: null }),
+            then: (onFulfilled: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+              Promise.resolve({ data: isTargeted ? [targetRow] : [], error: null }).then(onFulfilled, onRejected),
+          }
+          return q
+        },
+      }),
+    } as unknown as ConstructorParameters<typeof ProviderRegistry>[0]['supabase']
+
+    const registry = new TestProviderRegistry(fakeSupabase, noOnChain)
+    assert.deepEqual(await registry.listProviders(), [])
+    const res = await registry.findByOrigin('https://row101.example.com/endpoint')
+    assert.equal(res.status, 'listed')
+    if (res.status === 'listed') {
+      assert.equal(res.record.payee, 'GROW101')
+    }
+    assert.equal(calls.ilike?.column, 'base_url')
+    assert.equal(calls.ilike?.pattern, 'https://row101.example.com%')
+  })
+
+  it('reports timed-out on-chain accounts as unavailable rather than unlisted', { timeout: 5000 }, async (t) => {
+    t.mock.method(Horizon.Server.prototype, 'loadAccount', () => stalled())
+    const registry = new ProviderRegistry({
+      onChain: {
+        horizonUrl: 'https://horizon-testnet.stellar.org',
+        knownAccounts: ['SLOW_ACCT'],
+        timeoutMs: 50,
+      },
+    })
+    const res = await registry.findByOrigin('https://unknown.example.com/price')
+    assert.equal(res.status, 'unavailable')
+    if (res.status === 'unavailable') {
+      assert.match(res.reason, /SLOW_ACCT/)
+      assert.match(res.reason, /timed out/)
+    }
+    const health = registry.getHealth()
+    assert.equal(health.degraded, true)
+    assert.equal(health.supabase, 'unconfigured')
+    assert.match(health.onchain, /^error: /)
+  })
+
+  it('treats 404/NotFoundError accounts and missing Supabase rows as definitively unlisted', async () => {
+    const registry = new TestProviderRegistry(makeSupabaseMock([row('other', true)]), noOnChain)
+    const res = await registry.findByOrigin('https://definitively-unlisted.example.com/data')
+    assert.deepEqual(res, { status: 'unlisted' })
+    assert.deepEqual(registry.getHealth(), {
+      supabase: 'ok',
+      onchain: 'ok',
+      degraded: false,
+    })
   })
 })

@@ -342,6 +342,7 @@ function fakeResult(mode: string, amount: string): PaymentResult {
       txHash: null,
       mode: 'x402',
       amount: '0',
+      paid: false,
       timestamp: Date.now(),
     })
 
@@ -367,9 +368,9 @@ function fakeResult(mode: string, amount: string): PaymentResult {
 
 // ── Test 4c: a paid x402 result still commits when the txHash is absent ───────
 
-// The rollback above keys on `txHash === null && amount === '0'`. A facilitator
-// may omit `X-Payment-Response`, leaving txHash null on a genuinely paid call,
-// so the amount must still be recorded.
+// The rollback above keys on `paid: false`. A facilitator may omit
+// `X-Payment-Response`, leaving txHash null on a genuinely paid call, so the
+// amount must still be recorded.
 {
   const { manifest } = makeManifest({ modes: ['x402'] })
   const server = await startTestServer(makeManifestHandler(manifest))
@@ -389,6 +390,7 @@ function fakeResult(mode: string, amount: string): PaymentResult {
       txHash: null,
       mode: 'x402',
       amount: '0.001',
+      paid: true,
       timestamp: Date.now(),
     })
 
@@ -399,6 +401,49 @@ function fakeResult(mode: string, amount: string): PaymentResult {
     assert.equal(state.totalMicros, '10000', 'paid x402 spend must be recorded without a txHash')
 
     console.log('✓ Test 4c: paid x402 spend is recorded even when txHash is absent')
+  } finally {
+    await server.close()
+  }
+}
+
+// ── Test 4d: ten unchallenged mpp-charge 200s do not consume the spend cap ───
+
+// #817: a 2xx with no 402 challenge returns amount '0' and paid: false. Even a
+// Payment-Receipt header that sets txHash must not commit the manifest price.
+{
+  const { manifest } = makeManifest({ modes: ['mpp-charge'], mppChargeAmount: '0.0008' })
+  const server = await startTestServer(makeManifestHandler(manifest))
+
+  try {
+    const store = new InMemorySpendStore({ warn: false })
+    const client = new RouteDockClient({
+      wallet: Keypair.random(),
+      network: 'testnet',
+      spendCap: { daily: '0.0015', asset: 'USDC' },
+      spendStore: store,
+    })
+    stubTrustlineCache(client)
+
+    ;(client as any).charge.pay = async () => ({
+      data: { ok: true },
+      txHash: 'free-receipt-tx',
+      mode: 'mpp-charge',
+      amount: '0',
+      paid: false,
+      timestamp: Date.now(),
+    })
+
+    for (let i = 0; i < 10; i++) {
+      const result = await client.pay(`${server.url}/test`, { forceMode: 'mpp-charge' })
+      assert.equal(result.amount, '0', 'unchallenged response should report amount 0')
+      assert.equal(result.paid, false, 'unchallenged response should report paid false')
+    }
+
+    const status = await client.getSpendStatus()
+    assert.equal(status.spentToday, '0', 'ten unchallenged mpp-charge 200s must not spend the cap')
+    assert.equal((await store.read())?.endpoints[server.url], undefined)
+
+    console.log('✓ Test 4d: unchallenged mpp-charge 200s release their reservation')
   } finally {
     await server.close()
   }
@@ -736,6 +781,55 @@ function fakeResult(mode: string, amount: string): PaymentResult {
   assert.ok(duplicateThrew, 'two endpointCaps keys normalizing to the same origin should throw')
 
   console.log('✓ Test 11: invalid or ambiguous endpointCaps keys throw a typed config error')
+}
+
+// ── Test 12: Two clients sharing one InMemorySpendStore enforce cap atomically (#815)
+
+{
+  const { manifest } = makeManifest({ modes: ['mpp-charge'], mppChargeAmount: '0.60' })
+  const server = await startTestServer(makeManifestHandler(manifest))
+
+  try {
+    const sharedWallet = Keypair.random()
+    const sharedStore = new InMemorySpendStore({ warn: false })
+    const clientA = new RouteDockClient({
+      wallet: sharedWallet,
+      network: 'testnet',
+      spendCap: { daily: '1.00', asset: 'USDC' },
+      spendStore: sharedStore,
+    })
+    const clientB = new RouteDockClient({
+      wallet: sharedWallet,
+      network: 'testnet',
+      spendCap: { daily: '1.00', asset: 'USDC' },
+      spendStore: sharedStore,
+    })
+    stubTrustlineCache(clientA)
+    stubTrustlineCache(clientB)
+    ;(clientA as any).charge.pay = async () => fakeResult('mpp-charge', '0.60')
+    ;(clientB as any).charge.pay = async () => fakeResult('mpp-charge', '0.60')
+
+    const results = await Promise.allSettled([
+      clientA.pay(`${server.url}/test`),
+      clientB.pay(`${server.url}/test`),
+    ])
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled')
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+
+    assert.equal(fulfilled.length, 1, 'exactly one concurrent 0.60 payment should fit under 1.00 cap')
+    assert.equal(rejected.length, 1, 'the second concurrent 0.60 payment must be rejected')
+    assert.ok(rejected[0]!.reason instanceof RouteDockPolicyRejectError)
+    assert.equal((rejected[0]!.reason as RouteDockPolicyRejectError).reason, 'local_daily_cap_exceeded')
+
+    const state = await sharedStore.read()
+    assert.ok(state)
+    assert.equal(state.totalMicros, '6000000', 'shared store must record only the winning 0.60 payment')
+
+    console.log('✓ Test 12: Concurrent pay() across two clients sharing InMemorySpendStore enforces cap atomically')
+  } finally {
+    await server.close()
+  }
 }
 
 console.log('\nAll spend-cap tests passed.')
