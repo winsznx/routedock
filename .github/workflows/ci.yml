@@ -84,7 +84,7 @@ jobs:
         run: |
           psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS pgtap'
           shopt -s nullglob
-          tests=(supabase/tests/*.sql)
+          tests=(supabase/tests/*.test.sql)
           if (( ${#tests[@]} == 0 )); then
             echo "::error::No pgTAP test files found in supabase/tests/"
             exit 1
