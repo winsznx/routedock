@@ -90,6 +90,23 @@ export interface OrphanedSessionInfo {
   reason: OrphanReason
 }
 
+/**
+ * State of a session that was flagged orphaned and then served another
+ * verified voucher. Same shape as `OrphanedSessionInfo`, except the amounts
+ * describe the voucher that resumed the session and `reason` is what had
+ * flagged it before it came back.
+ */
+export interface SessionResumedInfo {
+  /** Cumulative amount of the voucher that resumed the session (7 dp). */
+  cumulativeAmount: string
+  /** Hex-encoded signature of that voucher. */
+  lastSignature: string
+  /** Vouchers received so far, including the one that resumed the session. */
+  voucherCount: number
+  /** What flagged the session orphaned before it resumed. */
+  reason: OrphanReason
+}
+
 export interface MppSessionHandlerOptions {
   payeeSecretKey: string
   network: Network
@@ -114,6 +131,14 @@ export interface MppSessionHandlerOptions {
    * SessionReconciler can settle it with the latest signed voucher.
    */
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  /**
+   * Called once when a session that was flagged orphaned serves another
+   * verified voucher, i.e. the agent came back. Move the persisted row out of
+   * `closing` and back to `open` here so the SessionReconciler stops treating
+   * the still-live session as abandoned. Fires before `onVoucher` for that
+   * voucher.
+   */
+  onSessionResumed?: (channelId: string, info: SessionResumedInfo) => Promise<void>
   /**
    * Flag the session orphaned after this many milliseconds with no voucher
    * activity. Disabled when unset.
@@ -150,6 +175,8 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
   let voucherCount = 0
   let sessionOpened = false
   let orphanFlagged = false
+  // Why `orphanFlagged` was set, reported back on the resume signal.
+  let orphanFlagReason: OrphanReason = 'idle-timeout'
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   // Set once a session is settled via DELETE so teardown handlers don't
   // re-flag an already-closed session as orphaned.
@@ -240,6 +267,7 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     await loadPersistedRecord()
     if (!sessionOpened || settledCleanly || orphanFlagged) return
     orphanFlagged = true
+    orphanFlagReason = reason
     clearIdleTimer()
 
     const cumulativeAmount = record ? (Number(record.amount) / 1e7).toFixed(7) : '0.0000000'
@@ -292,6 +320,11 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     record = { amount, signature: payload.signature, payer }
 
     voucherCount++
+    // A verified voucher on a flagged session means the agent is back: the
+    // session is live again, so clear the flag and tell the app to take the
+    // row out of `closing` before the reconciler settles it on-chain (#811).
+    const wasOrphaned = orphanFlagged
+    const resumeReason = orphanFlagReason
     settledCleanly = false
     orphanFlagged = false
     armIdleTimer()
@@ -306,6 +339,20 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
       voucherCount,
       sessionOpened: true,
     })
+
+    if (wasOrphaned && opts.onSessionResumed) {
+      try {
+        await opts.onSessionResumed(opts.channelFactory, {
+          cumulativeAmount: (Number(record.amount) / 1e7).toFixed(7),
+          lastSignature: record.signature,
+          voucherCount,
+          reason: resumeReason,
+        })
+      } catch (err) {
+        logger('error', '[mpp-session] onSessionResumed handler failed', { error: err })
+        opts.onCallbackError?.(err, 'onSessionResumed')
+      }
+    }
 
     if (!wasOpened) {
       if (opts.onSessionOpen) {
