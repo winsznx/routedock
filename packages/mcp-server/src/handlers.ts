@@ -35,7 +35,7 @@ import {
 // Horizon URL and USDC issuer tables instead of its own next to the providers
 // and the SDK.
 import { HORIZON_URLS, USDC_ISSUERS } from '@routedock/routedock/network'
-import { Keypair, Horizon } from '@stellar/stellar-sdk'
+import { Keypair, Horizon, StrKey } from '@stellar/stellar-sdk'
 import { MAX_PROVIDER_ROWS, MAX_REQUEST_BODY_BYTES, MAX_STREAM_MESSAGES, REQUEST_METHODS } from './tools.js'
 
 // ---------------------------------------------------------------------------
@@ -172,6 +172,11 @@ export interface PayForDataArgs {
   method?: (typeof REQUEST_METHODS)[number]
   headers?: Record<string, string>
   body?: string
+  expected_payee?: string
+}
+
+function isPayee(value: unknown): value is string {
+  return typeof value === 'string' && StrKey.isValidEd25519PublicKey(value)
 }
 
 /** Headers the SDK owns: a caller must never supply payment credentials. */
@@ -370,7 +375,7 @@ export async function handlePayForData(
   args: PayForDataArgs,
   deps: HandlerDeps,
 ): Promise<ToolResult> {
-  const { url, max_amount, preferred_mode, method, headers, body } = args
+  const { url, max_amount, preferred_mode, method, headers, body, expected_payee } = args
   const { client } = deps
 
   const maxStroops = parseUsdc(max_amount)
@@ -384,15 +389,28 @@ export async function handlePayForData(
   const built = buildPaymentRequest({ method, headers, body })
   if ('error' in built) return err(built.error)
 
+  if (expected_payee !== undefined && !isPayee(expected_payee)) {
+    return err('expected_payee must be a Stellar account address (G...) from a trusted registry record')
+  }
+
   // Bind the payment itself to the registered payee of a verified listed origin.
   const payeeCheck = await registeredPayeeFor(url, deps)
   if ('error' in payeeCheck) return err(payeeCheck.error)
+
+  if (
+    payeeCheck.expectedPayee !== undefined &&
+    expected_payee !== undefined &&
+    payeeCheck.expectedPayee !== expected_payee
+  ) {
+    return err('expected_payee does not match the verified registry payee for this provider')
+  }
+  const expectedPayee = payeeCheck.expectedPayee ?? expected_payee
 
   const modeOptions = {
     maxAmount: max_amount,
     ...(preferred_mode && { forceMode: preferred_mode }),
     ...(built.request && { request: built.request }),
-    ...(payeeCheck.expectedPayee && { expectedPayee: payeeCheck.expectedPayee }),
+    ...(expectedPayee && { expectedPayee }),
   }
 
   let result: PaymentResult
@@ -452,6 +470,7 @@ export async function handlePayForData(
 export interface OpenSessionArgs {
   url: string
   initial_deposit?: string
+  expected_payee?: string
 }
 
 /**
@@ -564,7 +583,7 @@ export async function handleOpenSession(
   deps: HandlerDeps,
   commitmentSecret: string | undefined,
 ): Promise<ToolResult> {
-  const { url, initial_deposit } = args
+  const { url, initial_deposit, expected_payee } = args
   const { client, openSessions, fetchManifest } = deps
 
   if (!commitmentSecret) {
@@ -582,8 +601,21 @@ export async function handleOpenSession(
     )
   }
 
+  if (expected_payee !== undefined && !isPayee(expected_payee)) {
+    return err('expected_payee must be a Stellar account address (G...) from a trusted registry record')
+  }
+
   const payeeCheck = await registeredPayeeFor(url, deps)
   if ('error' in payeeCheck) return err(payeeCheck.error)
+
+  if (
+    payeeCheck.expectedPayee !== undefined &&
+    expected_payee !== undefined &&
+    payeeCheck.expectedPayee !== expected_payee
+  ) {
+    return err('expected_payee does not match the verified registry payee for this provider')
+  }
+  const expectedPayee = payeeCheck.expectedPayee ?? expected_payee
 
   const parsed = new URL(url)
   const origin = parsed.origin
@@ -598,7 +630,7 @@ export async function handleOpenSession(
     fetchManifest ?? ((o: string, payee?: string) => sdkFetchManifest(o, undefined, undefined, payee))
   let cachedManifest: RouteDockManifest | undefined
   const loadManifest = async (): Promise<RouteDockManifest> => {
-    cachedManifest ??= await fetcher(origin, payeeCheck.expectedPayee)
+    cachedManifest ??= await fetcher(origin, expectedPayee)
     return cachedManifest
   }
 
@@ -663,7 +695,7 @@ export async function handleOpenSession(
 
   const session = await client.openSession(
     endpointUrl,
-    payeeCheck.expectedPayee ? { expectedPayee: payeeCheck.expectedPayee } : undefined,
+    expectedPayee ? { expectedPayee } : undefined,
   )
   openSessions.set(session.channelId, session)
 
@@ -1035,6 +1067,7 @@ export async function handleListProviders(
           // The registered payee: the trust anchor pay_for_data / open_session
           // bind the provider's manifest to.
           payee: r.payee,
+          ...(r.verified && isPayee(r.payee) && { expected_payee: r.payee }),
           source: r.source,
           assets,
           asset: assets[0] ?? null,
@@ -1108,6 +1141,7 @@ export async function handleListProviders(
         tags: p.tags,
         verified: p.verified ?? false,
         payee: p.payee ?? null,
+        ...(p.verified === true && isPayee(p.payee) && { expected_payee: p.payee }),
         assets,
         // The primary asset, kept alongside `assets` because single-asset
         // providers — the common case — only advertise one.

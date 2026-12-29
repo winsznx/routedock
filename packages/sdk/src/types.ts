@@ -277,6 +277,12 @@ export interface PreflightComplianceFlags {
   endpoint_sunset_at?: string
 }
 
+/** Options accepted by client.preflight(url, options). */
+export interface UrlPreflightOptions {
+  /** Out-of-band manifest payee for this call; overrides the client's default anchor. */
+  expectedPayee?: string
+}
+
 /** Result returned by client.preflight(url) — manifest compatibility check with no money movement */
 export interface UrlPreflightResult {
   /** Provider modes with an eligible asset for the requested URL; other modes are omitted. */

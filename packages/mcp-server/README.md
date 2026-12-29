@@ -81,6 +81,8 @@ Pay for a single data request from a RouteDock provider. Automatically selects t
 - `headers` (optional): Extra request headers as a name-to-string map. `Authorization` and `x-payment*`
   headers are rejected, because RouteDock sets the payment headers itself.
 - `body` (optional): Request body string, at most 64 KiB. Requires a method other than `GET`.
+- `expected_payee` (optional): Trusted Stellar payee (`G...`). Pass the `expected_payee` returned by
+  `list_providers` for a verified provider to bind this call to that account, including cached manifests.
 
 **Returns:** Payment result with mode, amount, transaction hash, and response data
 
@@ -99,6 +101,8 @@ check against the provider's `min_deposit`, not a fund transfer. Pass the return
   The endpoint must be `GET` and on the same origin. If none qualifies, the call fails without opening
   a session and lists the manifest's endpoints so you can retry with a full URL.
 - `initial_deposit` (optional): Amount in USDC you intend the channel to be funded with
+- `expected_payee` (optional): Trusted Stellar payee (`G...`), as returned for verified records by
+  `list_providers`. A mismatched manifest is rejected before the SDK opens the session or signs a voucher.
 
 **Returns:** `channel_id`, open transaction hash, and `endpoint_url` (the URL the session streams from)
 
@@ -156,7 +160,9 @@ origin, so listing keeps working with only one of them configured. At least one 
 health (`{ supabase, onchain, degraded }`), and each provider's
 capabilities, `verified` state, registered `payee`, `source` (`supabase` or `onchain`) and accepted `assets` (with
 `asset` as its primary one). Operator-verified providers are listed first, then the most recently seen. Unverified
-providers are listed too, flagged `verified: false`.
+providers are listed too, flagged `verified: false`. Verified records with a valid Stellar payee also
+include `expected_payee`: pass it to `pay_for_data` or `open_session` for that provider. Unverified records
+do not supply a trust anchor. All providers still share the server client's daily spend cap.
 
 **Payee binding.** When `pay_for_data` or `open_session` targets the origin of a listed provider, the payment
 itself is bound to that provider's registered `payee` (verified providers only): a manifest signed by a different key is rejected with
