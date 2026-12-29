@@ -380,7 +380,46 @@ test('100 dead rows no longer block a fresh recoverable row', async () => {
   assert.equal(store.find((row) => row.channel_id === 'CFRESH')?.status, 'closed')
 })
 
-test('reconcileAbandonedSessions marks a row closed when the channel is already closed on-chain', async () => {
+test('reconcileAbandonedSessions marks a row closed when the on-chain read confirms this payee settled', async () => {
+  const payeeKeypair = Keypair.random()
+  const { supabase, store } = makeSupabaseMock([closingSession(payeeKeypair)])
+  let recovered = false
+  let readArgs: unknown
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    channelClose: async () => {
+      throw new Error('channel has been closed')
+    },
+    readClosedChannel: async (args) => {
+      readArgs = args
+      return { outcome: 'settled', withdrawn: 50000n, txHash: 'settled-tx-hash' }
+    },
+    onRecovered: async () => {
+      recovered = true
+    },
+  })
+
+  assert.equal(stats.alreadyClosedCount, 1)
+  assert.equal(stats.refundedCount, 0)
+  assert.equal(stats.failedCount, 0)
+  assert.equal(stats.recoveredCount, 0)
+  assert.equal(stats.terminalCount, 0)
+  assert.equal(recovered, false)
+  assert.equal(store[0]?.status, 'closed')
+  assert.equal(store[0]?.settlement_tx_hash, 'settled-tx-hash')
+  assert.match(String(store[0]?.last_reconcile_error), /settled to payee/)
+  assert.deepEqual(readArgs, {
+    channelId: 'CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUCAH',
+    network: 'testnet',
+    payee: payeeKeypair.publicKey(),
+    expectedAmount: 50000n,
+  })
+})
+
+test('reconcileAbandonedSessions marks a refunded channel as refunded, not closed', async () => {
   const payeeKeypair = Keypair.random()
   const { supabase, store } = makeSupabaseMock([closingSession(payeeKeypair)])
   let recovered = false
@@ -392,16 +431,120 @@ test('reconcileAbandonedSessions marks a row closed when the channel is already 
     channelClose: async () => {
       throw new Error('channel has been closed')
     },
+    readClosedChannel: async () => ({ outcome: 'refunded', withdrawn: 0n, txHash: null }),
     onRecovered: async () => {
       recovered = true
     },
   })
 
-  assert.equal(stats.alreadyClosedCount, 1)
+  assert.equal(stats.alreadyClosedCount, 0)
+  assert.equal(stats.refundedCount, 1)
   assert.equal(stats.failedCount, 0)
   assert.equal(stats.recoveredCount, 0)
   assert.equal(stats.terminalCount, 0)
   assert.equal(recovered, false)
+  assert.equal(store[0]?.status, 'refunded')
+  assert.equal(store[0]?.settlement_tx_hash, null)
+  assert.match(String(store[0]?.last_reconcile_error), /refunded to funder/)
+})
+
+test('reconcileAbandonedSessions leaves an already-closed row closing when the on-chain read fails', async () => {
+  const payeeKeypair = Keypair.random()
+  const { supabase, store } = makeSupabaseMock([closingSession(payeeKeypair)])
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    channelClose: async () => {
+      throw new Error('channel has been closed')
+    },
+    readClosedChannel: async () => {
+      throw new Error('soroban rpc unavailable')
+    },
+  })
+
+  assert.equal(stats.alreadyClosedCount, 0)
+  assert.equal(stats.refundedCount, 0)
+  assert.equal(stats.failedCount, 1)
+  assert.equal(stats.terminalCount, 0)
+  assert.equal(store[0]?.status, 'closing')
+  assert.equal(store[0]?.reconcile_attempts, 1)
+  assert.match(String(store[0]?.last_reconcile_error), /soroban rpc unavailable/)
+  assert.match(String(stats.errors[0]?.reason), /on-chain outcome unknown/)
+})
+
+test('reconcileAbandonedSessions filters closing rows by updated_at before minIdleMs', async () => {
+  const payeeKeypair = Keypair.random()
+  const fresh = new Date().toISOString()
+  const { supabase } = makeSupabaseMock([
+    closingSession(payeeKeypair, { updated_at: fresh }),
+    closingSession(payeeKeypair, {
+      channel_id: 'CSTALE',
+      channel_contract: 'CSTALE',
+      updated_at: new Date(Date.now() - 60_000).toISOString(),
+    }),
+  ])
+  const closedChannels: string[] = []
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    minIdleMs: 30_000,
+    channelClose: async ({ channel }) => {
+      closedChannels.push(channel)
+      return 'tx-hash'
+    },
+  })
+
+  // Only the row that has been sitting untouched for longer than minIdleMs is
+  // closed; the fresh one may be a session that resumed and kept paying (#811).
+  assert.deepEqual(closedChannels, ['CSTALE'])
+  assert.equal(stats.orphanedCount, 1)
+  assert.equal(stats.recoveredCount, 1)
+})
+
+test('reconcileAbandonedSessions retries a row it already attempted even when it just bumped updated_at', async () => {
+  const payeeKeypair = Keypair.random()
+  const { supabase, store } = makeSupabaseMock([
+    closingSession(payeeKeypair, { reconcile_attempts: 1, updated_at: new Date().toISOString() }),
+  ])
+  let closeCalls = 0
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    channelClose: async () => {
+      closeCalls++
+      return 'tx-hash'
+    },
+  })
+
+  assert.equal(stats.orphanedCount, 1)
+  assert.equal(closeCalls, 1)
   assert.equal(store[0]?.status, 'closed')
-  assert.match(String(store[0]?.last_reconcile_error), /already closed/)
+})
+
+test('reconcileAbandonedSessions closes a closing row once it is idle past the default window', async () => {
+  const payeeKeypair = Keypair.random()
+  const { supabase } = makeSupabaseMock([
+    // Older than the 30 minute default by a wide margin.
+    closingSession(payeeKeypair, { updated_at: new Date(Date.now() - 45 * 60_000).toISOString() }),
+  ])
+  const closedChannels: string[] = []
+
+  const stats = await reconcileAbandonedSessions({
+    supabase,
+    network: 'testnet',
+    payeeSecretKey: payeeKeypair.secret(),
+    channelClose: async ({ channel }) => {
+      closedChannels.push(channel)
+      return 'tx-hash'
+    },
+  })
+
+  assert.deepEqual(closedChannels, ['CCK4XOW3YKQUEZFONUTINKMSNW7SNMRQZURME5U3UP7E6WNGK7UHUCAH'])
+  assert.equal(stats.recoveredCount, 1)
 })

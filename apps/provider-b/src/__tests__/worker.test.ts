@@ -154,7 +154,7 @@ describe('provider-b worker payment path & Durable Object routes', () => {
   })
 
   describe('scheduled() reconciliation logging', () => {
-    const emptyStats = { orphanedCount: 0, recoveredCount: 0, skippedCount: 0, failedCount: 0, alreadyClosedCount: 0, terminalCount: 0, errors: [] }
+    const emptyStats = { orphanedCount: 0, recoveredCount: 0, skippedCount: 0, failedCount: 0, alreadyClosedCount: 0, refundedCount: 0, terminalCount: 0, errors: [] }
 
     function cronEnv(reconcileSessions: () => Promise<unknown>): Env {
       const mockDOBinding = {
@@ -198,9 +198,8 @@ describe('provider-b worker payment path & Durable Object routes', () => {
     it('logs one summary line and one error per failed channel', async () => {
       const spies = spyOnConsole()
       const env = cronEnv(async () => ({
+        ...emptyStats,
         orphanedCount: 2,
-        recoveredCount: 0,
-        skippedCount: 0,
         failedCount: 2,
         errors: [
           { channelId: 'CCHANNELONE', reason: 'tx_bad_seq' },
@@ -231,6 +230,25 @@ describe('provider-b worker payment path & Durable Object routes', () => {
       await worker.scheduled({}, cronEnv(async () => ({ ...emptyStats, orphanedCount: 1, failedCount: 1, terminalCount: 1, errors: [{ channelId: 'C1', reason: 'boom' }] })))
 
       assert.match(onlyLine(loggedText(spies.log)), /terminal=1/)
+    })
+
+    it('logs repaired settled rows and refunded rows separately', async () => {
+      const spies = spyOnConsole()
+
+      await worker.scheduled(
+        {},
+        cronEnv(async () => ({
+          ...emptyStats,
+          orphanedCount: 2,
+          alreadyClosedCount: 1,
+          refundedCount: 1,
+        })),
+      )
+
+      const summary = onlyLine(loggedText(spies.log))
+      assert.match(summary, /already_closed=1/)
+      assert.match(summary, /refunded=1/)
+      assert.equal(spies.error.mock.callCount(), 0)
     })
 
     it('logs the summary as a heartbeat when nothing was orphaned', async () => {
