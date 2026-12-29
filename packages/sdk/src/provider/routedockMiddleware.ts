@@ -6,7 +6,11 @@ import { createMppSessionHandler } from './MppSessionHandler.js'
 import type { RouteDockManifest, PaymentMode } from '../types.js'
 import { signManifest } from '../manifest/sign.js'
 import type { SeenTxStore } from './SeenTxStore.js'
-import type { MppSessionHandlerOptions, OrphanedSessionInfo } from './MppSessionHandler.js'
+import type {
+  MppSessionHandlerOptions,
+  OrphanedSessionInfo,
+  SessionResumedInfo,
+} from './MppSessionHandler.js'
 import type { RouteDockLogger } from '../internal/logger.js'
 import type { VaultSettlementConfig } from '../internal/vaultConfig.js'
 
@@ -51,6 +55,12 @@ export interface RouteDockMiddlewareOptions {
    * close. Persist the session as `closing` for the SessionReconciler.
    */
   onOrphaned?: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  /**
+   * Called once when an mpp-session that was flagged orphaned serves another
+   * verified voucher. Move the persisted row from `closing` back to `open`
+   * here so the reconciler leaves the live session alone.
+   */
+  onSessionResumed?: (channelId: string, info: SessionResumedInfo) => Promise<void>
   /** Idle timeout (ms) after which an mpp-session is flagged orphaned. */
   idleTimeoutMs?: number
   /**
@@ -170,6 +180,7 @@ export function routedock(opts: RouteDockMiddlewareOptions): RequestHandler {
           ...(opts.onVoucher ? { onVoucher: opts.onVoucher } : {}),
           ...(opts.onCallbackError ? { onCallbackError: opts.onCallbackError } : {}),
           ...(opts.onOrphaned ? { onOrphaned: opts.onOrphaned } : {}),
+          ...(opts.onSessionResumed ? { onSessionResumed: opts.onSessionResumed } : {}),
           ...(opts.idleTimeoutMs != null ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
           ...(opts.sessionStore ? { sessionStore: opts.sessionStore } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
