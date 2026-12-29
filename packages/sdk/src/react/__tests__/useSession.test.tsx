@@ -77,7 +77,13 @@ function createMockSession(opts: {
       }
     },
     stats() {
-      return { vouchersIssued, currentCumulative, channelId: 'C123', openTxHash: 'open-hash' }
+      return {
+        rate: '0.0001',
+        vouchersIssued,
+        currentCumulative,
+        channelId: 'C123',
+        openTxHash: 'open-hash',
+      }
     },
   }
 
@@ -337,6 +343,7 @@ describe('useSession', () => {
     const mock = createMockSession()
     mock.setStats(0, '0.0005000')
     mock.handle.stats = () => ({
+      rate: '0.0001',
       vouchersIssued: 0,
       currentCumulative: '0.0005000',
       resumedCumulative: '0.0005000',

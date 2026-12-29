@@ -121,6 +121,7 @@ describe('SessionHandle.stats()', () => {
     const handle = await openHandle()
 
     const stats = handle.stats()
+    assert.equal(stats.rate, '0.0001')
     assert.equal(stats.vouchersIssued, 0)
     assert.equal(stats.currentCumulative, '0.0000000')
     assert.equal(stats.channelId, CHANNEL_CONTRACT)

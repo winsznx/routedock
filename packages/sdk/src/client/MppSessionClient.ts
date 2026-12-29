@@ -35,7 +35,7 @@ import {
 } from '../errors.js'
 import { withRetry, type RetryPolicy } from '../internal/retry.js'
 import { consoleLogger, type RouteDockLogger } from '../internal/logger.js'
-import { usdcToStroops } from '../internal/usdc.js'
+import { stroopsToUsdc, usdcToStroops } from '../internal/usdc.js'
 import { bytesToHex, bytesToUtf8 } from '../internal/encoding.js'
 import {
   prepareRequest,
@@ -556,6 +556,7 @@ export class MppSessionClient {
        */
       stats() {
         return {
+          rate: stroopsToUsdc(rateStroops),
           vouchersIssued,
           // Same conversion as SessionCloseResult.totalPaid so a per-session
           // sub-cap can be compared against stats().currentCumulative directly.

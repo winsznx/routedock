@@ -51,11 +51,16 @@ Optional `method` (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), `headers` (a name-t
 
 **Returns:** Payment result with mode, amount, transaction hash, and response data
 
-### 2. open_session(url, initial_deposit)
+### 2. open_session(url, max_rate, initial_deposit)
 
 Open a sustained MPP session for streaming data. Uses off-chain vouchers for low-cost repeated access.
 
 **Use case:** Streaming orderbooks, real-time data feeds, sustained access
+
+`max_rate` is required and must be a positive USDC amount as a decimal string with at most 7 decimal
+places (e.g. `"0.01"`). Call `quote_provider` first to see the provider's advertised per-voucher rate.
+If the manifest rate for the session mode is above `max_rate`, the call fails without opening a
+channel or signing a voucher.
 
 `url` is the provider's streaming endpoint, e.g. `https://api-b.routedock.xyz/stream/orderbook`. Vouchers
 and the closing `DELETE` go to this exact URL. A bare origin (`https://api-b.routedock.xyz`) is resolved
@@ -63,7 +68,7 @@ from the provider's `/.well-known/routedock.json`: `endpoints.stream` is used, o
 there is just one. It must be `GET` and on the same origin; otherwise the call fails without opening a
 session and lists the manifest's endpoints.
 
-**Returns:** `channel_id`, open transaction hash and `endpoint_url` — pass `channel_id` to `stream_session` and `close_session`
+**Returns:** `channel_id`, `rate` (the per-voucher price in USDC), open transaction hash and `endpoint_url` — pass `channel_id` to `stream_session` and `close_session`
 
 ### 3. stream_session(channel_id, max_messages)
 
@@ -72,9 +77,10 @@ Pull the next batch of streamed responses from a session opened with `open_sessi
 
 **Use case:** Consuming a streaming session's data after opening it
 
-**Returns:** The pulled messages. If a voucher fails mid-batch, the call returns `isError: true`
-with the already-paid messages, plus `count` and `stats`, so the caller can see what it was
-charged for in that call.
+**Returns:** The pulled messages plus `rate` (per-voucher price), `spent_this_call` (amount spent by
+this call), `total_spent` (the session's cumulative spend) and `stats`. If a voucher fails mid-batch,
+the call returns `isError: true` with the already-paid messages and the same cost fields, so the
+caller can see what it was charged for in that call.
 
 ### 4. close_session(channel_id)
 
@@ -118,7 +124,7 @@ primary one. The registry's full `manifest` JSONB is never returned.
 
 Get a provider's price without paying. Backed by the SDK's `client.preflight(url)`, which only fetches the provider's manifest: it never pays and never opens a session.
 
-**Use case:** Choose a `max_amount` for `pay_for_data`, or check `min_deposit` before `open_session`, instead of guessing
+**Use case:** Choose a `max_amount` for `pay_for_data` or a `max_rate` for `open_session`, or check `min_deposit` before `open_session`, instead of guessing
 
 **Returns:** `modes`, `costs` (one entry per mode: `amount`, `per` — `request` or `voucher` — `asset`, and `min_deposit` for session modes) and `compliance` (`deprecated_modes`, `endpoint_deprecated`, and `sunset_at` / `endpoint_sunset_at` when set)
 

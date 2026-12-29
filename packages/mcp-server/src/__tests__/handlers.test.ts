@@ -20,6 +20,7 @@ import {
   handleGetSpendStatus,
   type HandlerDeps,
   type PayForDataArgs,
+  type OpenSessionArgs,
   type ToolResult,
   type HorizonBalance,
   type ProviderRow,
@@ -107,6 +108,19 @@ describe('TOOLS schema regression', () => {
     assert.ok(description.includes('https://api-b.routedock.xyz/stream/orderbook'))
     assert.ok(!description.toLowerCase().includes('the base url of the provider'))
   })
+
+  it('open_session requires a max_rate price ceiling (issue #822)', () => {
+    const tool = TOOLS.find((t) => t.name === 'open_session')
+    assert.ok(tool, 'open_session tool must exist in TOOLS')
+
+    const schema = tool.inputSchema as unknown as {
+      properties: { max_rate: { type: string; description: string } }
+      required: string[]
+    }
+    assert.equal(schema.properties.max_rate.type, 'string')
+    assert.ok(schema.required.includes('max_rate'))
+    assert.ok(schema.properties.max_rate.description.includes('quote_provider'))
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -167,6 +181,14 @@ function makeClient(overrides: Partial<{
     openSession: overrides.openSession ?? (async () => ({
       channelId: 'CHAN1',
       openTxHash: 'OPEN_TX',
+      stats: () => ({
+        rate: '0.0001',
+        vouchersIssued: 0,
+        currentCumulative: '0.0000000',
+        resumedCumulative: '0.0000000',
+        channelId: 'CHAN1',
+        openTxHash: 'OPEN_TX',
+      }),
       stream: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
       close: async () => ({ closeTxHash: 'CLOSE_TX', totalPaid: '0.01', vouchersIssued: 3 }),
     })),
@@ -225,6 +247,13 @@ function makeSupabase(
 function makeStreamSession(items: unknown[]) {
   let idx = 0
   return {
+    stats: () => ({
+      rate: '0.0001',
+      vouchersIssued: idx,
+      currentCumulative: ((idx * 1_000) / 1e7).toFixed(7),
+      channelId: 'CHAN1',
+      openTxHash: null,
+    }),
     stream: () => ({
       [Symbol.asyncIterator]: () => ({
         next: async () =>
@@ -484,7 +513,7 @@ describe('handleOpenSession', () => {
     } as unknown as HandlerDeps['client']
     const sessions = new Map()
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com/stream/orderbook' },
+      { url: 'https://provider.example.com/stream/orderbook', max_rate: '0.01' },
       baseDeps({ client, openSessions: sessions }),
       'secret123',
     )
@@ -497,7 +526,7 @@ describe('handleOpenSession', () => {
 
   it('returns isError when COMMITMENT_SECRET is missing', async () => {
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com' },
+      { url: 'https://provider.example.com', max_rate: '0.01' },
       baseDeps(),
       undefined,
     )
@@ -509,7 +538,7 @@ describe('handleOpenSession', () => {
   it('opens a session and stores it in openSessions', async () => {
     const sessions = new Map()
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com/stream/orderbook' },
+      { url: 'https://provider.example.com/stream/orderbook', max_rate: '0.01' },
       baseDeps({ openSessions: sessions }),
       'secret123',
     )
@@ -517,8 +546,99 @@ describe('handleOpenSession', () => {
     const body = parseResult(result) as any
     assert.equal(body.success, true)
     assert.equal(body.channel_id, 'CHAN1')
+    assert.equal(body.rate, '0.0001')
     assert.ok(sessions.has('CHAN1'))
   })
+
+  it('forwards max_rate to client.openSession as maxRate', async () => {
+    const seen: unknown[] = []
+    const defaultClient = makeClient()
+    const deps = baseDeps({
+      client: makeClient({
+        openSession: async (url, options) => {
+          seen.push(options)
+          return defaultClient.openSession(url, options)
+        },
+      }),
+    })
+    const result = await handleOpenSession(
+      { url: 'https://provider.example.com/stream/orderbook', max_rate: '0.01' },
+      deps,
+      'secret123',
+    )
+    assert.equal(result.isError, undefined)
+    assert.deepEqual(seen, [{ maxRate: '0.01' }])
+  })
+
+  it('turns max_rate_exceeded into a readable isError', async () => {
+    const rejection = new RouteDockPolicyRejectError('max_rate_exceeded')
+    const sessions = new Map()
+    const result = await handleOpenSession(
+      { url: 'https://provider.example.com/stream/orderbook', max_rate: '0.001' },
+      baseDeps({
+        client: makeClient({ openSession: async () => { throw rejection } }),
+        openSessions: sessions,
+      }),
+      'secret123',
+    )
+    assert.equal(result.isError, true)
+    assert.match(String(payload(result).error), /exceeds max_rate 0\.001/)
+    assert.equal(sessions.size, 0)
+  })
+
+  it('does not convert unrelated policy failures into a max_rate error', async () => {
+    const rejection = new RouteDockPolicyRejectError('challenge_payee_mismatch')
+    const deps = baseDeps({ client: makeClient({ openSession: async () => { throw rejection } }) })
+    await assert.rejects(
+      handleOpenSession(
+        { url: 'https://provider.example.com/stream/orderbook', max_rate: '0.01' },
+        deps,
+        'secret123',
+      ),
+      (error: unknown) => error === rejection,
+    )
+  })
+
+  const INVALID_MAX_RATES: Array<[string, unknown]> = [
+    ['missing', undefined],
+    ['""', ''],
+    ['null', null],
+    ['"$0.01"', '$0.01'],
+    ['"abc"', 'abc'],
+    ['"one cent"', 'one cent'],
+    ['"0"', '0'],
+    ['"-1"', '-1'],
+    ['the number 0.01', 0.01],
+    ['excess precision', '0.00000001'],
+  ]
+
+  for (const [label, maxRate] of INVALID_MAX_RATES) {
+    it('rejects max_rate ' + label + ' before opening a session', async () => {
+      let openCalls = 0
+      let manifestFetches = 0
+      const deps = baseDeps({
+        client: makeClient({
+          openSession: async (url, options) => {
+            openCalls++
+            return makeClient().openSession(url, options)
+          },
+        }),
+        fetchManifest: async () => {
+          manifestFetches++
+          return {} as RouteDockManifest
+        },
+      })
+      const args = {
+        url: 'https://provider.example.com/stream/orderbook',
+        ...(maxRate !== undefined && { max_rate: maxRate }),
+      }
+      const result = await handleOpenSession(args as unknown as OpenSessionArgs, deps, 'secret123')
+      assert.equal(result.isError, true)
+      assert.match(String(payload(result).error), /max_rate must be a positive USDC amount/)
+      assert.equal(openCalls, 0)
+      assert.equal(manifestFetches, 0)
+    })
+  }
 
   it('returns isError when initial_deposit is below min_deposit', async () => {
     const fakeManifest = {
@@ -526,7 +646,7 @@ describe('handleOpenSession', () => {
     }
     const fetchManifest = async (_origin: string) => fakeManifest as unknown as RouteDockManifest
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '1.0' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '1.0' },
       baseDeps({ fetchManifest }),
       'secret123',
     )
@@ -543,7 +663,7 @@ describe('handleOpenSession', () => {
     const fetchManifest = async (_origin: string) => fakeManifest as unknown as RouteDockManifest
     const sessions = new Map()
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '5.0' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '5.0' },
       baseDeps({ openSessions: sessions, fetchManifest }),
       'secret123',
     )
@@ -557,7 +677,7 @@ describe('handleOpenSession', () => {
     }
     const fetchManifest = async (_origin: string) => fakeManifest as unknown as RouteDockManifest
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '1.0' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '1.0' },
       baseDeps({ fetchManifest }),
       'secret123',
     )
@@ -608,7 +728,7 @@ describe('handleOpenSession endpoint resolution', () => {
   it('resolves a bare origin to endpoints.stream', async () => {
     const { deps, manifestUrls, openedUrls } = resolutionDeps(STREAM_MANIFEST)
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com' },
+      { url: 'https://provider.example.com', max_rate: '0.01' },
       deps,
       'secret123',
     )
@@ -622,7 +742,7 @@ describe('handleOpenSession endpoint resolution', () => {
   it('resolves an origin with a trailing slash the same way', async () => {
     const { deps, openedUrls } = resolutionDeps(STREAM_MANIFEST)
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com/' },
+      { url: 'https://provider.example.com/', max_rate: '0.01' },
       deps,
       'secret123',
     )
@@ -635,7 +755,7 @@ describe('handleOpenSession endpoint resolution', () => {
       endpoints: { feed: { method: 'GET', path: '/v1/feed' } },
     })
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com' },
+      { url: 'https://provider.example.com', max_rate: '0.01' },
       deps,
       'secret123',
     )
@@ -652,7 +772,7 @@ describe('handleOpenSession endpoint resolution', () => {
       },
     })
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com' },
+      { url: 'https://provider.example.com', max_rate: '0.01' },
       deps,
       'secret123',
     )
@@ -669,7 +789,7 @@ describe('handleOpenSession endpoint resolution', () => {
   it('errors when the manifest lists no endpoints', async () => {
     const { deps, openedUrls } = resolutionDeps({ endpoints: {} })
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com' },
+      { url: 'https://provider.example.com', max_rate: '0.01' },
       deps,
       'secret123',
     )
@@ -683,7 +803,7 @@ describe('handleOpenSession endpoint resolution', () => {
       endpoints: { stream: { method: 'POST', path: '/stream/orderbook' } },
     })
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com' },
+      { url: 'https://provider.example.com', max_rate: '0.01' },
       deps,
       'secret123',
     )
@@ -698,7 +818,7 @@ describe('handleOpenSession endpoint resolution', () => {
         endpoints: { stream: { method: 'GET', path } },
       })
       const result = await handleOpenSession(
-        { url: 'https://provider.example.com' },
+        { url: 'https://provider.example.com', max_rate: '0.01' },
         deps,
         'secret123',
       )
@@ -710,7 +830,7 @@ describe('handleOpenSession endpoint resolution', () => {
   it('passes a URL with a path through unchanged without fetching the manifest', async () => {
     const { deps, manifestUrls, openedUrls } = resolutionDeps(STREAM_MANIFEST)
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com/stream/orderbook' },
+      { url: 'https://provider.example.com/stream/orderbook', max_rate: '0.01' },
       deps,
       'secret123',
     )
@@ -727,7 +847,7 @@ describe('handleOpenSession endpoint resolution', () => {
       pricing: { 'mpp-session': { min_deposit: '1.0' } },
     })
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '5.0' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '5.0' },
       deps,
       'secret123',
     )
@@ -756,6 +876,13 @@ describe('handleStreamSession', () => {
     const items = ['msg1', 'msg2', 'msg3']
     let idx = 0
     const fakeSession = {
+      stats: () => ({
+        rate: '0.0001',
+        vouchersIssued: idx,
+        currentCumulative: ((idx * 1_000) / 1e7).toFixed(7),
+        channelId: 'CHAN1',
+        openTxHash: null,
+      }),
       stream: () => ({
         [Symbol.asyncIterator]: () => ({
           next: async () =>
@@ -774,12 +901,22 @@ describe('handleStreamSession', () => {
     const body = parseResult(result) as any
     assert.equal(body.count, 2)
     assert.deepEqual(body.messages, ['msg1', 'msg2'])
+    assert.equal(body.rate, '0.0001')
+    assert.equal(body.spent_this_call, '0.0002000')
+    assert.equal(body.total_spent, '0.0002000')
   })
 
   it('stops early when stream is exhausted before max_messages', async () => {
     const items = ['only_one']
     let idx = 0
     const fakeSession = {
+      stats: () => ({
+        rate: '0.0001',
+        vouchersIssued: idx,
+        currentCumulative: ((idx * 1_000) / 1e7).toFixed(7),
+        channelId: 'CHAN1',
+        openTxHash: null,
+      }),
       stream: () => ({
         [Symbol.asyncIterator]: () => ({
           next: async () =>
@@ -796,6 +933,9 @@ describe('handleStreamSession', () => {
     )
     const body = parseResult(result) as any
     assert.equal(body.count, 1)
+    assert.equal(body.rate, '0.0001')
+    assert.equal(body.spent_this_call, '0.0001000')
+    assert.equal(body.total_spent, '0.0001000')
   })
 
   it('pulls exactly 1 message when max_messages is omitted', async () => {
@@ -810,12 +950,16 @@ describe('handleStreamSession', () => {
     const body = parseResult(result) as any
     assert.equal(body.count, 1)
     assert.deepEqual(body.messages, ['msg1'])
+    assert.equal(body.rate, '0.0001')
+    assert.equal(body.spent_this_call, '0.0001000')
+    assert.equal(body.total_spent, '0.0001000')
   })
 
   it('returns the paid prefix with stats when a later voucher fails', async () => {
     const stats = {
-      vouchersIssued: 2,
-      currentCumulative: '0.0002',
+      rate: '0.0001',
+      vouchersIssued: 0,
+      currentCumulative: '0.0000000',
       channelId: 'CHAN1',
       openTxHash: null,
     }
@@ -829,6 +973,8 @@ describe('handleStreamSession', () => {
             if (idx >= items.length) {
               throw new Error('local_daily_cap_exceeded')
             }
+            stats.vouchersIssued += 1
+            stats.currentCumulative = ((stats.vouchersIssued * 1_000) / 1e7).toFixed(7)
             return { done: false, value: items[idx++] }
           },
         }),
@@ -845,12 +991,37 @@ describe('handleStreamSession', () => {
     assert.ok(body.error.includes('local_daily_cap_exceeded'))
     assert.equal(body.channel_id, 'CHAN1')
     assert.equal(body.count, 2)
+    assert.equal(body.rate, '0.0001')
+    assert.equal(body.spent_this_call, '0.0002000')
+    assert.equal(body.total_spent, '0.0002000')
     assert.deepEqual(body.messages, ['msg1', 'msg2'])
     assert.deepEqual(body.stats, stats)
   })
 
+  it('reports rate, call spend and cumulative total after a successful batch', async () => {
+    const items = ['msg1', 'msg2']
+    const fakeSession = makeStreamSession(items)
+    const sessions = new Map<string, any>([['CHAN1', fakeSession]])
+    const result = await handleStreamSession(
+      { channel_id: 'CHAN1', max_messages: 2 },
+      baseDeps({ openSessions: sessions }),
+    )
+    assert.equal(result.isError, undefined)
+    const body = parseResult(result) as any
+    assert.equal(body.rate, '0.0001')
+    assert.equal(body.spent_this_call, '0.0002000')
+    assert.equal(body.total_spent, '0.0002000')
+    assert.equal(body.stats.currentCumulative, '0.0002000')
+  })
+
   it('resolves with an empty partial batch when the first voucher fails', async () => {
-    const stats = { vouchersIssued: 0, currentCumulative: '0', channelId: 'CHAN1', openTxHash: null }
+    const stats = {
+      rate: '0.0001',
+      vouchersIssued: 0,
+      currentCumulative: '0',
+      channelId: 'CHAN1',
+      openTxHash: null,
+    }
     const fakeSession = {
       stats: () => stats,
       stream: () => ({
@@ -869,6 +1040,9 @@ describe('handleStreamSession', () => {
     assert.equal(result.isError, true)
     const body = parseResult(result) as any
     assert.equal(body.count, 0)
+    assert.equal(body.rate, '0.0001')
+    assert.equal(body.spent_this_call, '0.0000000')
+    assert.equal(body.total_spent, '0')
     assert.deepEqual(body.messages, [])
   })
 
@@ -886,7 +1060,16 @@ describe('handleStreamSession', () => {
         return { done: true, value: undefined }
       },
     }
-    const fakeSession = { stream: () => ({ [Symbol.asyncIterator]: () => iterator }) }
+    const fakeSession = {
+      stats: () => ({
+        rate: '0.0001',
+        vouchersIssued: idx,
+        currentCumulative: ((idx * 1_000) / 1e7).toFixed(7),
+        channelId: 'CHAN1',
+        openTxHash: null,
+      }),
+      stream: () => ({ [Symbol.asyncIterator]: () => iterator }),
+    }
     const sessions = new Map<string, any>([['CHAN1', fakeSession]])
     await handleStreamSession(
       { channel_id: 'CHAN1', max_messages: 2 },
@@ -907,7 +1090,13 @@ describe('handleStreamSession', () => {
       },
     }
     const fakeSession = {
-      stats: () => ({ vouchersIssued: 0, currentCumulative: '0', channelId: 'CHAN1', openTxHash: null }),
+      stats: () => ({
+        rate: '0.0001',
+        vouchersIssued: 0,
+        currentCumulative: '0',
+        channelId: 'CHAN1',
+        openTxHash: null,
+      }),
       stream: () => ({ [Symbol.asyncIterator]: () => iterator }),
     }
     const sessions = new Map<string, any>([['CHAN1', fakeSession]])
@@ -1703,7 +1892,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
       })) as unknown as typeof fetch
     try {
       const result = await handleOpenSession(
-        { url: 'https://missing-manifest.example.com', initial_deposit: '5.0' },
+        { url: 'https://missing-manifest.example.com', max_rate: '0.01', initial_deposit: '5.0' },
         baseDeps(),
         'secret123',
       )
@@ -1718,7 +1907,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
 
   it('turns a manifest timeout into a tool error instead of hanging', async () => {
     const result = await handleOpenSession(
-      { url: 'https://slow-provider.example.com', initial_deposit: '5.0' },
+      { url: 'https://slow-provider.example.com', max_rate: '0.01', initial_deposit: '5.0' },
       baseDeps({
         fetchManifest: async () => {
           throw new RouteDockManifestTimeoutError('manifest fetch timed out after 5000ms')
@@ -1734,7 +1923,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
   it('refuses a deposit that parseFloat would have accepted', async () => {
     for (const bad of ['abc', '1,000', '-5.0']) {
       const result = await handleOpenSession(
-        { url: 'https://provider.example.com', initial_deposit: bad },
+        { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: bad },
         baseDeps(),
         'secret123',
       )
@@ -1750,14 +1939,14 @@ describe('handleOpenSession manifest trust (#825)', () => {
       endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
     } as unknown as RouteDockManifest
     const below = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '0.3' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '0.3' },
       baseDeps({ fetchManifest: async () => manifest }),
       'secret123',
     )
     assert.equal(below.isError, true, '0.3 is below 0.3000001 in stroops')
 
     const at = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '0.3000001' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '0.3000001' },
       baseDeps({ fetchManifest: async () => manifest, openSessions: new Map() }),
       'secret123',
     )
@@ -1770,7 +1959,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
       endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
     } as unknown as RouteDockManifest
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '0.0000001' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '0.0000001' },
       baseDeps({ fetchManifest: async () => manifest, openSessions: new Map() }),
       'secret123',
     )
@@ -1783,7 +1972,7 @@ describe('handleOpenSession manifest trust (#825)', () => {
       endpoints: { stream: { method: 'GET', path: '/stream/orderbook' } },
     } as unknown as RouteDockManifest
     const result = await handleOpenSession(
-      { url: 'https://provider.example.com', initial_deposit: '5.0' },
+      { url: 'https://provider.example.com', max_rate: '0.01', initial_deposit: '5.0' },
       baseDeps({ fetchManifest: async () => manifest }),
       'secret123',
     )

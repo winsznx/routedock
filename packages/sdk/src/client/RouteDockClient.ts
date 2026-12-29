@@ -808,6 +808,31 @@ export class RouteDockClient {
       )
     }
 
+    if (options?.maxRate !== undefined) {
+      const pricing = manifest.pricing[mode]
+      if (!pricing) {
+        throw new RouteDockManifestError(`manifest.pricing.${mode} missing`)
+      }
+      let ceiling: bigint
+      try {
+        ceiling = usdcToStroops(options.maxRate)
+      } catch (cause) {
+        throw new RouteDockPolicyRejectError('max_amount_invalid', { cause })
+      }
+      let rate: bigint
+      try {
+        rate = usdcToStroops(pricing.rate)
+      } catch (cause) {
+        throw new RouteDockManifestError(
+          `manifest.pricing.${mode}.rate is not a valid USDC amount: "${pricing.rate}"`,
+          { cause },
+        )
+      }
+      if (rate > ceiling) {
+        throw new RouteDockPolicyRejectError('max_rate_exceeded')
+      }
+    }
+
     const secret = _secrets.get(this)
     if (!secret) {
       throw new RouteDockManifestError(

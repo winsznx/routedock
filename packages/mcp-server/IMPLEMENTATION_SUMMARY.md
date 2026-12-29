@@ -28,14 +28,16 @@ A complete Model Context Protocol (MCP) server for RouteDock that exposes Stella
    - Validates max_amount against provider pricing
    - Returns payment result with tx hash and data
 
-2. **open_session(url, initial_deposit)**
+2. **open_session(url, max_rate, initial_deposit)**
    - Opens MPP session for streaming data
    - Requires COMMITMENT_SECRET
+   - Requires a positive `max_rate` ceiling and refuses a provider rate above it
    - Persists the returned session handle (keyed by channel_id) so it can be
      looked up again by stream_session/close_session
 
 3. **stream_session(channel_id, max_messages)**
    - Pulls the next batch of streamed responses from an open session
+   - Reports `rate`, `spent_this_call`, and `total_spent` on success or partial failure
 
 4. **close_session(channel_id)**
    - Settles and closes an open session on-chain, releasing its collateral
