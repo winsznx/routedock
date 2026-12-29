@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import {
   GITHUB_ACTIONS_APP_ID,
+  NOT_RELEASE_BLOCKING,
   REQUIRED_CI_CONTEXTS,
   evaluateCheckRuns,
   fetchCheckRuns,
@@ -87,6 +88,29 @@ test('ci.yml declares merge_group and defines every required CI context', () => 
   }
 })
 
+const ciJobKeys = [...ci.split('\njobs:\n')[1].matchAll(/^  ([a-z][a-z0-9-]*):\s*$/gm)].map(
+  (match) => match[1],
+)
+
+function unlistedCiJobs(yaml) {
+  const jobs = [...yaml.split('\njobs:\n')[1].matchAll(/^  ([a-z][a-z0-9-]*):\s*$/gm)].map(
+    (match) => match[1],
+  )
+  return jobs.filter(
+    (job) => !REQUIRED_CI_CONTEXTS.includes(job) && !NOT_RELEASE_BLOCKING.includes(job),
+  )
+}
+
+test('every ci.yml job is required by the release gate or explicitly exempt', () => {
+  assert.ok(ciJobKeys.length > 0, 'ci.yml must define at least one job')
+  assert.deepEqual(unlistedCiJobs(ci), [])
+})
+
+test('drift guard fails when a new ci.yml job is neither gated nor exempt', () => {
+  const withExtraJob = ci.replace('\njobs:\n', '\njobs:\n  throwaway-job:\n    runs-on: ubuntu-latest\n')
+  assert.deepEqual(unlistedCiJobs(withExtraJob), ['throwaway-job'])
+})
+
 function makeRuns(overrides = {}) {
   return REQUIRED_CI_CONTEXTS.map((name, index) => ({
     id: 100 + index,
@@ -96,6 +120,15 @@ function makeRuns(overrides = {}) {
     app: { id: GITHUB_ACTIONS_APP_ID },
     ...overrides[name],
   }))
+}
+
+for (const context of ['release-rehearsal', 'migrations']) {
+  test(`evaluateCheckRuns fails when ${context} fails`, () => {
+    const runs = makeRuns({ [context]: { status: 'completed', conclusion: 'failure' } })
+    const evaluated = evaluateCheckRuns(runs)
+    assert.equal(evaluated.state, 'failed')
+    assert.deepEqual(evaluated.failed, [{ name: context, conclusion: 'failure' }])
+  })
 }
 
 test('waitForCi passes once all required CI checks succeed across polling rounds', async () => {
