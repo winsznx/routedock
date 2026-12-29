@@ -79,6 +79,7 @@ export const TOOLS: Tool[] = [
           type: 'string',
           maxLength: MAX_REQUEST_BODY_BYTES,
           description: `Optional request body, sent as-is (e.g. a JSON string), at most ${MAX_REQUEST_BODY_BYTES} bytes (64 KiB). Not allowed with GET.`,
+        },
         expected_payee: {
           type: 'string',
           description:
