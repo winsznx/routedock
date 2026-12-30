@@ -26,6 +26,8 @@ import {
   resolveSessionDelete,
   voucherRecordKey as buildVoucherRecordKey,
 } from './internal/sessionClose.js'
+import { inCumulativeOrder } from './internal/voucherOrder.js'
+import { createVoucherReplayGuard, type VoucherReplayOptions } from './internal/voucherReplay.js'
 
 /** Store shape extended with optional atomic update operation. */
 export type ChannelStore = MppxStore.Store & {
@@ -153,6 +155,11 @@ export interface MppSessionHandlerOptions {
    * `AGENT_VAULT_CONTRACT`/`AGENT_VAULT_CONTRACT_ID` env vars when unset.
    */
   vaultSettlement?: VaultSettlementConfig
+  /**
+   * Bounds for accepting a resend of a voucher already verified (#833): the
+   * client resends the same voucher after a 5xx, 429 or dropped connection.
+   */
+  sessionReplay?: VoucherReplayOptions
 }
 
 export function createMppSessionHandler(opts: MppSessionHandlerOptions): RequestHandler {
@@ -167,6 +174,11 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
   const closeRecordKey = `routedock:session:close:${opts.channelFactory}`
 
   const innerStore = opts.sessionStore ?? Store.memory()
+  const replayGuard = createVoucherReplayGuard(
+    innerStore,
+    `routedock:session:replay:${opts.channelFactory}`,
+    opts.sessionReplay,
+  )
 
   // The last voucher mppx actually verified — amount, its signature, and the
   // payer it named. Only `commit` (called after a successful verify) may set
@@ -377,22 +389,27 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     secretKey: opts.payeeSecretKey,
     methods: [
       withTypedChannelErrors(
-        onVerifiedCredential(
-          stellar.channel({
-            channel: opts.channelFactory,
-            commitmentKey: opts.commitmentPublicKey,
-            network: networkId,
-            store: wrappedStore,
-            sourceAccount: payeeKeypair.publicKey(),
-            feePayer: channelAuthorizer(payeeKeypair),
-          }) as Method.AnyServer,
-          commit,
+        inCumulativeOrder(
+          onVerifiedCredential(
+            stellar.channel({
+              channel: opts.channelFactory,
+              commitmentKey: opts.commitmentPublicKey,
+              network: networkId,
+              store: wrappedStore,
+              sourceAccount: payeeKeypair.publicKey(),
+              feePayer: channelAuthorizer(payeeKeypair),
+            }) as Method.AnyServer,
+            commit,
+          ),
+          innerStore,
+          opts.channelFactory,
         ),
       ),
     ],
   })
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    let verificationOver: (() => void) | undefined
     try {
       if (req.method === 'DELETE') {
         await loadPersistedRecord()
@@ -448,6 +465,7 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
               orphanFlagged = false
               record = null
               await innerStore.delete(voucherRecordKey)
+              await replayGuard.clear()
               res.status(409).json({
                 error: 'channel_closed',
                 message: 'channel is already closed on-chain',
@@ -516,8 +534,38 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
         orphanFlagged = false
         record = null
         await innerStore.delete(voucherRecordKey)
+        await replayGuard.clear()
         clearIdleTimer()
         return
+      }
+
+      // A byte-identical resend of a voucher this channel already verified
+      // (the client retrying after a 5xx, 429 or dropped connection) goes to
+      // the route again without re-verifying or committing it (#833).
+      const endpoint =
+        (req.originalUrl ?? `${req.baseUrl ?? ''}${req.path ?? ''}`).split('?')[0] || '/'
+      const authorization = req.headers['authorization']
+      const replayKey = await replayGuard.keyFor(
+        typeof authorization === 'string' ? authorization : undefined,
+        req.method,
+        endpoint,
+      )
+      const trackResponse = (key: string) => {
+        res.on('finish', () => { void replayGuard.settle(key, res.statusCode) })
+        // Same disconnect guard as a first send: see below.
+        res.on('close', () => {
+          if (!res.writableFinished) void flagOrphan('connection-closed')
+        })
+      }
+      if (replayKey) {
+        const admitted = await replayGuard.admit(replayKey)
+        if (admitted === 'replay') {
+          logger('debug', '[mpp-session] resent voucher accepted without re-verification')
+          trackResponse(replayKey)
+          next()
+          return
+        }
+        verificationOver = admitted
       }
 
       // Never hand mppx the live body stream: the route's parser still needs it.
@@ -551,13 +599,21 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
       // armed per request. Listen on the response: `req` 'close' also fires on
       // normal completion (Node >= 16). Only a response cut off before it
       // finished counts as a disconnect.
-      res.on('close', () => {
-        if (!res.writableFinished) void flagOrphan('connection-closed')
-      })
+      if (replayKey) {
+        await replayGuard.remember(replayKey)
+        verificationOver?.()
+        trackResponse(replayKey)
+      } else {
+        res.on('close', () => {
+          if (!res.writableFinished) void flagOrphan('connection-closed')
+        })
+      }
 
       next()
     } catch (err) {
       next(err)
+    } finally {
+      verificationOver?.()
     }
   }
 }

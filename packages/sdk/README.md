@@ -315,6 +315,21 @@ app.get('/stream', (_req, res) => res.json({ price: '42' }))
 | `onVoucher(index, cumulativeAmount)` | Each verified ed25519 commitment | No |
 | `onSettled(txHash, amount, mode)` | Channel close transaction confirmed | Yes |
 
+### Resent vouchers
+
+The session client signs one voucher per item. When a request fails in a way it can retry (a 5xx, a 429 or a dropped connection), it resends that exact voucher instead of signing a higher cumulative. The provider has already verified and recorded that voucher, so all three adapters (Express, Fastify and Hono) recognise a byte-identical resend and pass it to the route again:
+
+- **No new charge.** The resend isn't verified or recorded again, so the voucher count, the cumulative and `onVoucher` stay as they were.
+- **Same route only.** A resend counts only for the same method and path, within 60 seconds of verification.
+- **Limited resends.** A voucher can be resent at most 3 times (the client's default retry budget), and only once after a response for it was delivered. A voucher can't buy extra items.
+- **Pipelined streams.** The last 16 vouchers are remembered, so a stream with `concurrency` can resend any voucher still in flight.
+- **Everything else still gets a 402.** That includes an older cumulative with a different signature.
+- **Survives a restart.** The state is kept in `sessionStore` next to the voucher record, so with a durable store a rebuilt handler (a process or Durable Object restart) still accepts a resend.
+
+Pipelined vouchers travel on separate connections and can arrive out of order, while `@stellar/mpp` only accepts rising cumulatives. A voucher that arrives ahead of the ones below it is held for up to 2 seconds so they can be verified first. If the client really skipped a cumulative, the voucher is verified after that wait.
+
+Tune the window with `sessionReplay: { windowMs, maxReplays, size }`, or set `maxReplays: 0` to turn it off.
+
 ## Running a provider in production
 
 The defaults on every adapter — `routedockHono`, Express `routedock()`, and

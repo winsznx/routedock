@@ -13,6 +13,7 @@ import type {
 } from './MppSessionHandler.js'
 import type { RouteDockLogger } from '../internal/logger.js'
 import type { VaultSettlementConfig } from '../internal/vaultConfig.js'
+import type { VoucherReplayOptions } from './internal/voucherReplay.js'
 
 export interface RouteDockMiddlewareOptions {
   modes: PaymentMode[]
@@ -85,6 +86,12 @@ export interface RouteDockMiddlewareOptions {
    * `AGENT_VAULT_CONTRACT_ID` env vars when unset.
    */
   vaultSettlement?: VaultSettlementConfig
+  /**
+   * Bounds for accepting a resend of an mpp-session voucher already verified
+   * (#833): the client resends the same voucher after a 5xx, 429 or dropped
+   * connection. Defaults: 60 s window, 3 resends, 16 recent vouchers.
+   */
+  sessionReplay?: VoucherReplayOptions
 }
 
 /**
@@ -183,6 +190,7 @@ export function routedock(opts: RouteDockMiddlewareOptions): RequestHandler {
           ...(opts.sessionStore ? { sessionStore: opts.sessionStore } : {}),
           ...(opts.logger ? { logger: opts.logger } : {}),
           ...(opts.vaultSettlement ? { vaultSettlement: opts.vaultSettlement } : {}),
+          ...(opts.sessionReplay ? { sessionReplay: opts.sessionReplay } : {}),
         }),
       )
     }
@@ -253,3 +261,4 @@ export function routedock(opts: RouteDockMiddlewareOptions): RequestHandler {
 }
 
 export type { VaultSettlementConfig } from '../internal/vaultConfig.js'
+export type { VoucherReplayOptions } from './internal/voucherReplay.js'
