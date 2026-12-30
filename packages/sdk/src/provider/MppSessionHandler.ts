@@ -19,7 +19,6 @@ import {
 import type { Method } from 'mppx'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { hexToBytes } from '../internal/encoding.js'
-import { createVoucherReplayGuard, type VoucherReplayOptions } from './internal/voucherReplay.js'
 import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
 import { readJsonBodyOnce, toBodylessFetchRequest } from './internal/nodeFetchRequest.js'
 import {
@@ -27,6 +26,8 @@ import {
   resolveSessionDelete,
   voucherRecordKey as buildVoucherRecordKey,
 } from './internal/sessionClose.js'
+import { inCumulativeOrder } from './internal/voucherOrder.js'
+import { createVoucherReplayGuard, type VoucherReplayOptions } from './internal/voucherReplay.js'
 
 /** Store shape extended with optional atomic update operation. */
 export type ChannelStore = MppxStore.Store & {
@@ -172,13 +173,12 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
   // already broadcast instead of closing the channel twice (#819).
   const closeRecordKey = `routedock:session:close:${opts.channelFactory}`
 
-  const innerStore = Store.memory()
+  const innerStore = opts.sessionStore ?? Store.memory()
   const replayGuard = createVoucherReplayGuard(
     innerStore,
     `routedock:session:replay:${opts.channelFactory}`,
     opts.sessionReplay,
   )
-  const innerStore = opts.sessionStore ?? Store.memory()
 
   // The last voucher mppx actually verified — amount, its signature, and the
   // payer it named. Only `commit` (called after a successful verify) may set
@@ -389,22 +389,27 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     secretKey: opts.payeeSecretKey,
     methods: [
       withTypedChannelErrors(
-        onVerifiedCredential(
-          stellar.channel({
-            channel: opts.channelFactory,
-            commitmentKey: opts.commitmentPublicKey,
-            network: networkId,
-            store: wrappedStore,
-            sourceAccount: payeeKeypair.publicKey(),
-            feePayer: channelAuthorizer(payeeKeypair),
-          }) as Method.AnyServer,
-          commit,
+        inCumulativeOrder(
+          onVerifiedCredential(
+            stellar.channel({
+              channel: opts.channelFactory,
+              commitmentKey: opts.commitmentPublicKey,
+              network: networkId,
+              store: wrappedStore,
+              sourceAccount: payeeKeypair.publicKey(),
+              feePayer: channelAuthorizer(payeeKeypair),
+            }) as Method.AnyServer,
+            commit,
+          ),
+          innerStore,
+          opts.channelFactory,
         ),
       ),
     ],
   })
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    let verificationOver: (() => void) | undefined
     try {
       if (req.method === 'DELETE') {
         await loadPersistedRecord()
@@ -460,6 +465,7 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
               orphanFlagged = false
               record = null
               await innerStore.delete(voucherRecordKey)
+              await replayGuard.clear()
               res.status(409).json({
                 error: 'channel_closed',
                 message: 'channel is already closed on-chain',
@@ -551,14 +557,17 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
           if (!res.writableFinished) void flagOrphan('connection-closed')
         })
       }
-      if (replayKey && (await replayGuard.claim(replayKey))) {
-        logger('debug', '[mpp-session] resent voucher accepted without re-verification')
-        trackResponse(replayKey)
-        next()
-        return
+      if (replayKey) {
+        const admitted = await replayGuard.admit(replayKey)
+        if (admitted === 'replay') {
+          logger('debug', '[mpp-session] resent voucher accepted without re-verification')
+          trackResponse(replayKey)
+          next()
+          return
+        }
+        verificationOver = admitted
       }
 
-      const fetchReq = MppxRequest.fromNodeListener(req, res)
       // Never hand mppx the live body stream: the route's parser still needs it.
       const fetchReq = toBodylessFetchRequest(req, res)
 
@@ -592,6 +601,7 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
       // finished counts as a disconnect.
       if (replayKey) {
         await replayGuard.remember(replayKey)
+        verificationOver?.()
         trackResponse(replayKey)
       } else {
         res.on('close', () => {
@@ -602,6 +612,8 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
       next()
     } catch (err) {
       next(err)
+    } finally {
+      verificationOver?.()
     }
   }
 }

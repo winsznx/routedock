@@ -51,6 +51,7 @@ import {
   voucherRecordKey as buildVoucherRecordKey,
 } from './internal/sessionClose.js'
 import { filterReplayHeaders, pickPaymentHeaders } from './internal/paymentHeaders.js'
+import { inCumulativeOrder } from './internal/voucherOrder.js'
 import {
   createVoucherReplayGuard,
   type VoucherReplayGuard,
@@ -599,12 +600,10 @@ interface MppSessionHandlerState {
   mppx: unknown
   /** Handle a DELETE channel-close request; returns the HTTP response. */
   handleDelete(c: DeleteContext): Promise<Response>
-  /** Arm the connection-closed orphan guard (idempotent). */
-  armAbortGuard(c: SignalContext): void
-  /** Recently verified vouchers a client may resend (#833). */
-  replay: VoucherReplayGuard
   /** Arm the connection-closed orphan guard for this request only. */
   armAbortGuard(c: SignalContext): AbortGuard
+  /** Recently verified vouchers a client may resend (#833). */
+  replay: VoucherReplayGuard
 }
 
 /** The last verified voucher: amount, its signature, and the payer it named. */
@@ -636,10 +635,6 @@ function createMppSessionHandlerState(
     `routedock:session:replay:${sessionPricing.channelFactory}`,
     opts.sessionReplay,
   )
-  // mppx's own cumulative entry for this channel — the highest voucher it has
-  // verified, written through wrappedStore independently of routedock's
-  // record. It is the only floor a handler with no record can read.
-  const cumulativeKey = `stellar:channel:cumulative:${sessionPricing.channelFactory}`
   // The last voucher mppx actually verified — amount, its signature, and the
   // payer it named. Only `commit` (called after a successful verify) may set
   // this; nothing derived from an unverified header may reach it.
@@ -853,16 +848,20 @@ function createMppSessionHandlerState(
     secretKey: opts.payeeSecretKey,
     methods: [
       withTypedChannelErrors(
-        onVerifiedCredential(
-          mppChannel({
-            channel: sessionPricing.channelFactory,
-            commitmentKey: opts.commitmentPublicKey!,
-            network: networkId,
-            store: wrappedStore,
-            sourceAccount: payeeKeypair.publicKey(),
-            feePayer: channelAuthorizer(payeeKeypair),
-          }) as Method.AnyServer,
-          commit,
+        inCumulativeOrder(
+          onVerifiedCredential(
+            mppChannel({
+              channel: sessionPricing.channelFactory,
+              commitmentKey: opts.commitmentPublicKey!,
+              network: networkId,
+              store: wrappedStore,
+              sourceAccount: payeeKeypair.publicKey(),
+              feePayer: channelAuthorizer(payeeKeypair),
+            }) as Method.AnyServer,
+            commit,
+          ),
+          innerStore,
+          sessionPricing.channelFactory,
         ),
       ),
     ],
@@ -932,6 +931,7 @@ function createMppSessionHandlerState(
             abortListenerArmed = false
             clearIdleTimer()
             await innerStore.delete(voucherRecordKey)
+            await replay.clear()
             return c.json(
               { error: 'channel_closed', message: 'channel is already closed on-chain' },
               409,
@@ -1000,7 +1000,6 @@ function createMppSessionHandlerState(
         record = null
         await innerStore.delete(voucherRecordKey)
         await replay.clear()
-        abortListenerArmed = false
 
         return c.json({ closeTxHash })
       }
@@ -1075,6 +1074,7 @@ function createMppSessionHonoHandler(
   const logger = resolveLogger(opts.logger)
   return async (c, next) => {
     let guard: AbortGuard | undefined
+    let verificationOver: (() => void) | undefined
     try {
       if (c.req.method === 'DELETE') {
         // `await` so a rejected close is caught below rather than escaping.
@@ -1090,12 +1090,17 @@ function createMppSessionHonoHandler(
         config.mode === 'mpp-session'
           ? await state.replay.keyFor(c.req.header('authorization'), c.req.method, c.req.path)
           : null
-      if (replayKey && (await state.replay.claim(replayKey))) {
-        logger('debug', `[${config.mode}] resent voucher accepted without re-verification`)
-        state.armAbortGuard(c as unknown as SignalContext)
-        await next()
-        await state.replay.settle(replayKey, c.res.status)
-        return
+      if (replayKey) {
+        const admitted = await state.replay.admit(replayKey)
+        if (admitted === 'replay') {
+          logger('debug', `[${config.mode}] resent voucher accepted without re-verification`)
+          guard = state.armAbortGuard(c as unknown as SignalContext)
+          await next()
+          await state.replay.settle(replayKey, c.res.status)
+          guard.trackResponse(c)
+          return
+        }
+        verificationOver = admitted
       }
 
       const result = await (
@@ -1120,9 +1125,9 @@ function createMppSessionHonoHandler(
         return new Response(await challenge.text(), { status: 402, headers })
       }
 
-      state.armAbortGuard(c as unknown as SignalContext)
-      if (replayKey) await state.replay.remember(replayKey)
       guard = state.armAbortGuard(c as unknown as SignalContext)
+      if (replayKey) await state.replay.remember(replayKey)
+      verificationOver?.()
 
       // mpp-session-ws: the verified request is a WebSocket handshake, so hand
       // control to the app's upgrade route (it checks MPP_SESSION_WS_VERIFIED)
@@ -1145,6 +1150,8 @@ function createMppSessionHonoHandler(
       }
       logger('error', `[${config.mode}] Session error`, { error: err })
       return c.json({ error: 'Session payment failed' }, 500)
+    } finally {
+      verificationOver?.()
     }
   }
 }

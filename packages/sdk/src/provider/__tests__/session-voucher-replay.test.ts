@@ -32,6 +32,7 @@ import { routedock } from '../routedockMiddleware.js'
 import { routedockFastify } from '../fastify.js'
 import { routedockHono } from '../hono.js'
 import { createVoucherReplayGuard } from '../internal/voucherReplay.js'
+import { inCumulativeOrder } from '../internal/voucherOrder.js'
 import type { PaymentMode, RouteDockManifest } from '../../types.js'
 import type { VoucherReplayOptions } from '../internal/voucherReplay.js'
 import { manifestForOptions, TEST_CHANNEL_CONTRACT } from './helpers/manifestFixture.js'
@@ -40,12 +41,24 @@ import { manifestForOptions, TEST_CHANNEL_CONTRACT } from './helpers/manifestFix
 // RPC stub: prepare_commitment returns sha256(channel | amount)
 // ---------------------------------------------------------------------------
 
+/**
+ * Extra delay, in ms, for the first simulation of a cumulative (in stroops).
+ * The client simulates a voucher before the provider does, so this makes that
+ * voucher reach the provider after the ones signed behind it.
+ */
+const signingDelays = new Map<bigint, number>()
+
 const proto = rpc.Server.prototype as unknown as Record<string, unknown>
 proto.getAccount = async (address: string) => new Account(address, '1')
 proto.simulateTransaction = async (tx: Transaction) => {
   const op = tx.operations[0] as unknown as { func: xdr.HostFunction }
   const invoke = op.func.invokeContract()
   const amount = scValToNative(invoke.args()[0]!) as bigint
+  const delay = signingDelays.get(amount)
+  if (delay !== undefined) {
+    signingDelays.delete(amount)
+    await new Promise((r) => setTimeout(r, delay))
+  }
   const contract = Buffer.from(invoke.contractAddress().contractId() as unknown as Uint8Array).toString('hex')
   const bytes = createHash('sha256').update(`${contract}|${amount}`).digest()
   return {
@@ -64,6 +77,7 @@ proto.simulateTransaction = async (tx: Transaction) => {
 // ---------------------------------------------------------------------------
 
 const RATE = '0.0001'
+const RATE_STROOPS = 1_000n
 const payee = Keypair.random()
 const commitment = Keypair.random()
 
@@ -94,6 +108,9 @@ const route = {
 let onVoucherCalls: Array<{ index: number; amount: string }> = []
 
 function options(extra: { sessionReplay?: VoucherReplayOptions; sessionStore?: unknown } = {}) {
+  // Bound per provider, so a voucher still in flight when a test ends is never
+  // counted by the next test.
+  const calls = onVoucherCalls
   const base = {
     modes: ['mpp-session'] as PaymentMode[],
     pricing: { 'mpp-session': { rate: RATE, channelFactory: TEST_CHANNEL_CONTRACT } },
@@ -104,7 +121,7 @@ function options(extra: { sessionReplay?: VoucherReplayOptions; sessionStore?: u
     commitmentPublicKey: commitment.publicKey(),
     logger: () => {},
     onVoucher: async (_channel: string, index: number, amount: string) => {
-      onVoucherCalls.push({ index, amount })
+      calls.push({ index, amount })
     },
     ...extra,
   }
@@ -240,6 +257,7 @@ const cumulativeFor = (vouchers: number) => ((vouchers * Number(RATE) * 1e7) / 1
 beforeEach(() => {
   route.reset()
   onVoucherCalls = []
+  signingDelays.clear()
 })
 
 for (const adapter of ['express', 'fastify', 'hono'] as const) {
@@ -280,6 +298,19 @@ for (const adapter of ['express', 'fastify', 'hono'] as const) {
       assert.ok(indices.length >= items.length && indices.length <= stats.vouchersIssued)
     })
 
+    it('stream({ concurrency: 4 }) survives vouchers that arrive out of order', async () => {
+      const url = await start(adapter)
+      // Voucher 2 reaches the provider well after vouchers 3 and 4.
+      signingDelays.set(2n * RATE_STROOPS, 150)
+      route.failOn.add(2)
+      const { items } = await take(url, 8, 4)
+      assert.equal(items.length, 8)
+      await new Promise((r) => setTimeout(r, 300))
+      const expected = onVoucherCalls.map((_, i) => ({ index: i + 1, amount: cumulativeFor(i + 1) }))
+      assert.ok(expected.length >= items.length)
+      assert.deepEqual(onVoucherCalls, expected, 'committed once each, in cumulative order')
+    })
+
     it('a resend to a different path or method, or past the limit, gets a 402', async () => {
       const url = await start(adapter)
       await take(url, 1)
@@ -297,6 +328,33 @@ for (const adapter of ['express', 'fastify', 'hono'] as const) {
       const second = await fetch(`${url}/stream`, { headers: { authorization } })
       assert.equal(second.status, 402)
       assert.equal(onVoucherCalls.length, 1, 'no replay was committed as a new voucher')
+    })
+
+    it('a resend that arrives while the first copy is still being verified is not refused', async () => {
+      const url = await start(adapter)
+      const session = await openSession(url)
+      // The provider verifies voucher 1 slowly: the delay is set once the
+      // client has signed it, so it is the provider's simulation that waits.
+      const realFetch = globalThis.fetch
+      let first: Promise<Response> | undefined
+      let resend: Promise<Response> | undefined
+      globalThis.fetch = async (input, init) => {
+        const authorization = new Headers(init?.headers).get('authorization')
+        if (!authorization || resend) return realFetch(input, init)
+        signingDelays.set(RATE_STROOPS, 150)
+        first = realFetch(input, init)
+        await new Promise((r) => setTimeout(r, 50))
+        resend = realFetch(`${url}/stream`, { headers: { authorization } })
+        return first
+      }
+      try {
+        for await (const _ of session.stream()) break
+      } finally {
+        globalThis.fetch = realFetch
+      }
+      assert.equal((await first!).status, 200)
+      assert.equal((await resend!).status, 200)
+      assert.equal(onVoucherCalls.length, 1, 'committed once')
     })
 
     it('a resend outside the window gets a 402', async () => {
@@ -380,5 +438,61 @@ describe('#833 voucher replay guard', () => {
     await g.remember(key)
     await g.clear()
     assert.equal(await g.claim(key), false)
+  })
+})
+
+describe('#833 vouchers verified in cumulative order', () => {
+  const RATE_UNITS = 10n
+
+  /** A method that, like @stellar/mpp, refuses a cumulative not above the last. */
+  function ordered(waitMs: number) {
+    const store = Store.memory()
+    const verified: number[] = []
+    const key = `stellar:channel:cumulative:${TEST_CHANNEL_CONTRACT}`
+    const method = {
+      async verify({ credential }: { credential: { payload: { amount: string } } }) {
+        const amount = BigInt(credential.payload.amount)
+        const last = BigInt(((await store.get(key)) as { amount?: string } | null)?.amount ?? '0')
+        await new Promise((r) => setTimeout(r, 1))
+        if (amount <= last) throw new Error('must be greater than previous cumulative')
+        await store.put(key, { amount: String(amount) })
+        verified.push(Number(amount / RATE_UNITS))
+        return 'receipt'
+      },
+    }
+    const wrapped = inCumulativeOrder(method as never, store, TEST_CHANNEL_CONTRACT, waitMs)
+    const send = (n: number) =>
+      wrapped.verify({
+        credential: {
+          payload: { amount: String(BigInt(n) * RATE_UNITS) },
+          challenge: { request: { amount: String(RATE_UNITS) } },
+        },
+      } as never)
+    return { send, verified }
+  }
+
+  it('holds a voucher until the ones below it are verified', async () => {
+    const { send, verified } = ordered(5_000)
+    const late = [send(4), send(3), send(2)]
+    await new Promise((r) => setTimeout(r, 20))
+    assert.deepEqual(verified, [], 'voucher 1 has not arrived')
+    await Promise.all([...late, send(1)])
+    assert.deepEqual(verified, [1, 2, 3, 4])
+  })
+
+  it('stops waiting for a cumulative the client skipped, still lowest first', async () => {
+    const { send, verified } = ordered(40)
+    await send(1)
+    await Promise.all([send(5), send(4), send(3)])
+    assert.deepEqual(verified, [1, 3, 4, 5])
+  })
+
+  it('refuses a cumulative that was already passed, and goes on after a refusal', async () => {
+    const { send, verified } = ordered(5_000)
+    await send(1)
+    await send(2)
+    await assert.rejects(send(1), /must be greater/)
+    await send(3)
+    assert.deepEqual(verified, [1, 2, 3])
   })
 })

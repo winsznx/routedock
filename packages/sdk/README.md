@@ -324,7 +324,9 @@ The session client signs one voucher per item. When a request fails in a way it 
 - **Limited resends.** A voucher can be resent at most 3 times (the client's default retry budget), and only once after a response for it was delivered. A voucher can't buy extra items.
 - **Pipelined streams.** The last 16 vouchers are remembered, so a stream with `concurrency` can resend any voucher still in flight.
 - **Everything else still gets a 402.** That includes an older cumulative with a different signature.
-- **Survives a restart (Hono).** The state is kept in `sessionStore` next to the voucher record, so a handler rebuilt on the same store (a Durable Object restart) still accepts a resend.
+- **Survives a restart.** The state is kept in `sessionStore` next to the voucher record, so with a durable store a rebuilt handler (a process or Durable Object restart) still accepts a resend.
+
+Pipelined vouchers travel on separate connections and can arrive out of order, while `@stellar/mpp` only accepts rising cumulatives. A voucher that arrives ahead of the ones below it is held for up to 2 seconds so they can be verified first. If the client really skipped a cumulative, the voucher is verified after that wait.
 
 Tune the window with `sessionReplay: { windowMs, maxReplays, size }`, or set `maxReplays: 0` to turn it off.
 

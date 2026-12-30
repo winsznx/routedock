@@ -25,9 +25,9 @@
  * The window holds the last `size` vouchers (default 16) so a pipelined
  * stream (`stream({ concurrency })`) can replay any voucher still in flight.
  *
- * State lives in the session store next to the voucher record, so a Hono
- * handler rebuilt on the same `sessionStore` (a Durable Object restart) still
- * accepts a replay. Uses only Web APIs (crypto.subtle), so it is Workers-safe.
+ * State lives in the session store next to the voucher record, so a handler
+ * rebuilt on the same `sessionStore` (a process or Durable Object restart)
+ * still accepts a replay. Uses only Web APIs (crypto.subtle), so it is Workers-safe.
  */
 
 export interface VoucherReplayOptions {
@@ -62,6 +62,15 @@ interface Entry {
 export interface VoucherReplayGuard {
   /** The replay key for a request, or null when it carries no Payment credential. */
   keyFor(authorization: string | undefined, method: string, path: string): Promise<string | null>
+  /**
+   * Decides what to do with a request carrying `key`. Returns 'replay' when it
+   * is an accepted resend of a verified voucher. Otherwise the caller must
+   * verify it, `remember` it on success, and always call the returned function
+   * once verification is over. A resend that arrives while the first copy is
+   * still being verified (the client's connection dropped early) waits for
+   * that outcome instead of failing on the already used challenge.
+   */
+  admit(key: string): Promise<'replay' | (() => void)>
   /** True, and counts the replay, when `key` is a verified voucher that may be resent. */
   claim(key: string): Promise<boolean>
   /** Records a voucher mppx has just verified. */
@@ -139,7 +148,29 @@ export function createVoucherReplayGuard(
     await store.put(storeKey, { entries: entries.slice(-size) })
   }
 
-  return {
+  /** Vouchers being verified right now; each promise settles when it is over. */
+  const verifying = new Map<string, Promise<void>>()
+
+  const guard: VoucherReplayGuard = {
+    async admit(key) {
+      for (;;) {
+        const pending = verifying.get(key)
+        if (pending) {
+          await pending
+          continue
+        }
+        if (await guard.claim(key)) return 'replay'
+        // Another copy may have started verifying while claim() ran.
+        if (verifying.has(key)) continue
+        let finish!: () => void
+        verifying.set(key, new Promise<void>((resolve) => { finish = resolve }))
+        return () => {
+          verifying.delete(key)
+          finish()
+        }
+      }
+    },
+
     async keyFor(authorization, method, path) {
       if (!authorization || !/^Payment\s/i.test(authorization)) return null
       return sha256Hex([method.toUpperCase(), path, authorization].join('\n'))
@@ -186,4 +217,5 @@ export function createVoucherReplayGuard(
       })
     },
   }
+  return guard
 }
