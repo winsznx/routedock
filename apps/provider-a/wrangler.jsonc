@@ -20,9 +20,9 @@
       "custom_domain": true
     }
   ],
-  // Non-secret configuration only. STELLAR_PAYEE_SECRET, SUPABASE_SERVICE_KEY
-  // and OPENZEPPELIN_API_KEY are set with `wrangler secret put` and must never
-  // appear here — this file is committed.
+  // Non-secret configuration only. STELLAR_PAYEE_SECRET, SUPABASE_SERVICE_KEY,
+  // OPENZEPPELIN_API_KEY and the optional STELLAR_SETTLEMENT_SIGNERS are set
+  // with `wrangler secret put` and must never appear here — this file is committed.
   "vars": {
     "STELLAR_NETWORK": "testnet",
     "PUBLIC_BASE_URL": "https://api-a.routedock.xyz"

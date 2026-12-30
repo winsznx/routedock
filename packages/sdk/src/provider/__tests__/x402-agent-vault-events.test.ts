@@ -211,6 +211,7 @@ function diagnosticEvent(): xdr.DiagnosticEvent {
 let simulatedEvents: xdr.DiagnosticEvent[] = []
 let minResourceFee = '10000'
 let sent = 0
+let sentFrom: string[] = []
 
 const proto = rpc.Server.prototype as unknown as Record<string, unknown>
 const horizonProto = Horizon.Server.prototype as unknown as Record<string, unknown>
@@ -230,8 +231,9 @@ before(() => {
     }),
     getLatestLedger: async () => ({ id: 'l', sequence: LEDGER, protocolVersion: 23 }),
     getAccount: async (address: string) => new Account(address, '100'),
-    sendTransaction: async () => {
+    sendTransaction: async (tx: { innerTransaction?: { source: string }; source?: string }) => {
       sent++
+      sentFrom.push((tx.innerTransaction ?? tx).source!)
       return { status: 'PENDING', hash: `hash-${sent}`, latestLedger: LEDGER, latestLedgerCloseTime: 0 }
     },
     getTransaction: async () => ({ status: 'SUCCESS' }),
@@ -258,6 +260,7 @@ beforeEach(() => {
   simulatedEvents = [paymentAuthorizedEvent(), transferEvent(VAULT)]
   minResourceFee = '10000'
   sent = 0
+  sentFrom = []
 })
 
 // ── Adapters ─────────────────────────────────────────────────────────────────
@@ -295,9 +298,9 @@ const viaFetch = (url: string) => async (header: string) => {
   return { status: res.status, body: (await res.json()) as { price?: string; error?: string; reason?: string } }
 }
 
-async function expressApp(): Promise<Served> {
+async function expressApp(extra: { settlementSigners?: string[] } = {}): Promise<Served> {
   const app = express()
-  app.use(routedock(ADAPTER_OPTS))
+  app.use(routedock({ ...ADAPTER_OPTS, ...extra }))
   app.get('/price', (_req, res) => {
     res.json({ price: '42' })
   })
@@ -305,9 +308,9 @@ async function expressApp(): Promise<Served> {
   return { request: viaFetch(url), close }
 }
 
-async function honoApp(): Promise<Served> {
+async function honoApp(extra: { settlementSigners?: string[] } = {}): Promise<Served> {
   const app = new Hono()
-  app.use('*', routedockHono(ADAPTER_OPTS))
+  app.use('*', routedockHono({ ...ADAPTER_OPTS, ...extra }))
   app.get('/price', (c) => c.json({ price: '42' }))
   return {
     request: async (header) => {
@@ -318,14 +321,41 @@ async function honoApp(): Promise<Served> {
   }
 }
 
-async function fastifyApp(): Promise<Served> {
+async function fastifyApp(extra: { settlementSigners?: string[] } = {}): Promise<Served> {
   const fastify = Fastify()
-  await fastify.register(routedockFastify(ADAPTER_OPTS))
+  await fastify.register(routedockFastify({ ...ADAPTER_OPTS, ...extra }))
   fastify.get('/price', async () => ({ price: '42' }))
   await fastify.listen({ port: 0, host: '127.0.0.1' })
   const address = fastify.server.address()
   const port = typeof address === 'object' && address ? address.port : 0
   return { request: viaFetch(`http://127.0.0.1:${port}`), close: () => fastify.close() }
+}
+
+// ── Settlement signers (#834) keep the vault rules ──────────────────────────
+
+for (const [name, make] of [
+  ['Express', expressApp],
+  ['Fastify', fastifyApp],
+  ['Hono', honoApp],
+] as const) {
+  it(`${name}: a vault payment settles from a settlement signer, and a third contract's event is still refused`, async () => {
+    const signers = [Keypair.random(), Keypair.random()]
+    const app = await make({ settlementSigners: signers.map((s) => s.secret()) })
+    try {
+      const res = await app.request(await paymentHeader('vault'))
+      assert.equal(res.status, 200, JSON.stringify(res.body))
+      assert.equal(sent, 1)
+      assert.ok(signers.some((s) => s.publicKey() === sentFrom[0]), 'submitted by a signer, not the payee')
+
+      simulatedEvents = [paymentAuthorizedEvent(OTHER_CONTRACT), transferEvent(VAULT)]
+      const refused = await app.request(await paymentHeader('vault'))
+      assert.equal(refused.status, 402)
+      assert.equal(refused.body.reason, 'invalid_exact_stellar_payload_event_not_transfer')
+      assert.equal(sent, 1)
+    } finally {
+      await app.close()
+    }
+  })
 }
 
 // ── Acceptance: vault payments settle ────────────────────────────────────────

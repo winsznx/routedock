@@ -10,6 +10,7 @@ import {
 } from '@stellar/stellar-sdk'
 import type { Server as SorobanServer } from '@stellar/stellar-sdk/rpc'
 import { createSorobanRpcServer } from './vaultRpc.js'
+import { withAccount } from './accountQueue.js'
 import type { RouteDockLogger } from '../../internal/logger.js'
 import type { VaultSettlementConfig } from '../../internal/vaultConfig.js'
 
@@ -199,42 +200,46 @@ export async function recordSessionSettlement(
     const rpcUrl = request.config.rpcUrl ?? DEFAULT_RPC_URLS[request.network]
     const server: SorobanServer = await createSorobanRpcServer(rpcUrl)
 
-    const sourceAccount = await server.getAccount(payeeKeypair.publicKey())
-    const tx = buildSessionSettlementTransaction(
-      sourceAccount,
-      request.config.contract,
-      request.channelId,
-      addresses,
-      request.amount,
-      request.voucherCount,
-      networkPassphrase,
-    )
-    const preparedTx = await server.prepareTransaction(tx)
-    preparedTx.sign(payeeKeypair)
+    // The payee account also submits x402 and mpp-charge settlements and
+    // channel closes: queue on its lane so the sequence numbers never clash (#834).
+    return await withAccount(request.network, payeeKeypair.publicKey(), async () => {
+      const sourceAccount = await server.getAccount(payeeKeypair.publicKey())
+      const tx = buildSessionSettlementTransaction(
+        sourceAccount,
+        request.config.contract,
+        request.channelId,
+        addresses,
+        request.amount,
+        request.voucherCount,
+        networkPassphrase,
+      )
+      const preparedTx = await server.prepareTransaction(tx)
+      preparedTx.sign(payeeKeypair)
 
-    const sent = await server.sendTransaction(preparedTx)
-    if (sent.status === 'ERROR') {
+      const sent = await server.sendTransaction(preparedTx)
+      if (sent.status === 'ERROR') {
+        return reportFailure({
+          txHash: sent.hash || preparedTx.hash().toString('hex'),
+          reason: describeSendError(sent),
+        })
+      }
+      const txHash = sent.hash || preparedTx.hash().toString('hex')
+
+      const confirmation = await waitForConfirmation(server, txHash)
+      if (confirmation === 'success') {
+        logger('debug', '[vault] recorded session_settled', {
+          channelId: request.channelId,
+          txHash,
+        })
+        return { ok: true, txHash }
+      }
       return reportFailure({
-        txHash: sent.hash || preparedTx.hash().toString('hex'),
-        reason: describeSendError(sent),
-      })
-    }
-    const txHash = sent.hash || preparedTx.hash().toString('hex')
-
-    const confirmation = await waitForConfirmation(server, txHash)
-    if (confirmation === 'success') {
-      logger('debug', '[vault] recorded session_settled', {
-        channelId: request.channelId,
         txHash,
+        reason:
+          confirmation === 'failed'
+            ? 'transaction failed on-chain'
+            : `confirmation timed out after ${CONFIRM_TIMEOUT_MS}ms`,
       })
-      return { ok: true, txHash }
-    }
-    return reportFailure({
-      txHash,
-      reason:
-        confirmation === 'failed'
-          ? 'transaction failed on-chain'
-          : `confirmation timed out after ${CONFIRM_TIMEOUT_MS}ms`,
     })
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err)

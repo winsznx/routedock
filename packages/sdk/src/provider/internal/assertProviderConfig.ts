@@ -19,6 +19,7 @@ export interface ProviderConfigLike {
   network: 'testnet' | 'mainnet'
   payeeSecretKey: string
   manifest: RouteDockManifest
+  settlementSigners?: readonly string[] | undefined
 }
 
 type FlatMode = 'x402' | 'mpp-charge'
@@ -56,6 +57,8 @@ function sameAmount(adapter: string, label: string, optionValue: string, manifes
  *     session `rate` and `channel_factory`).
  *  4. `assetContract`, `asset` (when given) and `network` match the manifest.
  *  5. `payeeSecretKey` belongs to `manifest.payee`, and `payee` equals it.
+ *  6. `settlementSigners`, when given, is a non-empty list of distinct valid
+ *     secret keys. Errors name the position, never the key.
  *
  * @throws RouteDockManifestError naming the adapter and the mismatched field.
  */
@@ -155,4 +158,36 @@ export function assertProviderConfig(opts: ProviderConfigLike, adapterName: stri
       `${adapterName}: payee "${opts.payee}" does not match manifest.payee "${manifest.payee}"`,
     )
   }
+
+  // 6. settlement signers (#834). Messages name the index only: a secret key
+  // must never reach a log line or an error report.
+  assertSettlementSigners(opts.settlementSigners, adapterName)
+}
+
+function assertSettlementSigners(signers: unknown, adapterName: string): void {
+  if (signers === undefined) return
+  if (!Array.isArray(signers) || signers.length === 0) {
+    throw new RouteDockManifestError(
+      `${adapterName}: settlementSigners must be a non-empty array of Stellar secret keys; omit it to settle from the payee account`,
+    )
+  }
+  const seen = new Map<string, number>()
+  signers.forEach((secret: unknown, index: number) => {
+    let publicKey: string
+    try {
+      if (typeof secret !== 'string') throw new Error('not a string')
+      publicKey = Keypair.fromSecret(secret).publicKey()
+    } catch {
+      throw new RouteDockManifestError(
+        `${adapterName}: settlementSigners[${index}] is not a valid Stellar secret key`,
+      )
+    }
+    const earlier = seen.get(publicKey)
+    if (earlier !== undefined) {
+      throw new RouteDockManifestError(
+        `${adapterName}: settlementSigners[${index}] repeats settlementSigners[${earlier}] (${publicKey}); each signer account settles one payment per ledger, so a duplicate adds no capacity`,
+      )
+    }
+    seen.set(publicKey, index)
+  })
 }
