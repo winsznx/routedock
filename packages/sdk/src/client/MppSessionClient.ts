@@ -51,6 +51,27 @@ export const TX_CONFIRM_INTERVAL_MS = 1_000
 export const TX_CONFIRM_TIMEOUT_MS = 30_000
 
 /**
+ * Pull a human-readable reason out of a non-ok close response without throwing.
+ * Providers answer 409 with `{ error, message }`; anything else yields ''.
+ */
+async function readCloseErrorDetail(resp: Response): Promise<string> {
+  try {
+    const raw = await resp.text()
+    if (!raw) return ''
+    try {
+      const parsed = JSON.parse(raw) as { message?: unknown; error?: unknown }
+      if (typeof parsed.message === 'string' && parsed.message) return parsed.message
+      if (typeof parsed.error === 'string' && parsed.error) return parsed.error
+    } catch {
+      return raw.slice(0, 200)
+    }
+    return ''
+  } catch {
+    return ''
+  }
+}
+
+/**
  * Polls Soroban RPC server.getTransaction until the transaction succeeds, fails, or times out.
  * Returns the hash on SUCCESS, throws RouteDockDisputeError on FAILED or timeout.
  */
@@ -222,9 +243,6 @@ export class MppSessionClient {
     const agentPublicKey = this.keypair.publicKey()
     const agentKeypair = this.keypair
 
-    let currentCumulative = 0n
-    let vouchersIssued = 0
-
     // ── Per-voucher challenge guard ─────────────────────────────────────────
     // The provider authors the 402 challenge and the channel client signs the
     // cumulative amount it contains, so an unchecked challenge lets a provider
@@ -242,11 +260,12 @@ export class MppSessionClient {
     }
 
     const store = options?.store
+    const defaultStoreNetworkId = this.network === 'mainnet' ? STELLAR_PUBNET : STELLAR_TESTNET
     // Next cumulative this client is willing to sign. null until the first
-    // challenge seeds it (from the store when one is configured).
+    // challenge seeds it (or seeded immediately when a store is supplied).
     let reservedCumulative: bigint | null = null
-    // Memoized first-challenge store read, so concurrent vouchers share one
-    // round-trip and cannot both seed from a stale baseline.
+    // Memoized store read, so concurrent vouchers or open-time seeding share
+    // one lookup and cannot seed from a stale baseline.
     let storeSeed: Promise<bigint> | undefined
 
     const seedFromStore = (networkId: string, channel: string): Promise<bigint> => {
@@ -267,6 +286,17 @@ export class MppSessionClient {
       })
       return storeSeed
     }
+
+    const resumedCumulativeStroops = store
+      ? await seedFromStore(defaultStoreNetworkId, channelFactory)
+      : 0n
+    if (store) {
+      reservedCumulative = resumedCumulativeStroops
+    }
+
+    let currentCumulative = resumedCumulativeStroops
+    let vouchersIssued = 0
+    let closed = false
 
     /**
      * Validates a provider challenge and reserves the next cumulative amount.
@@ -371,9 +401,18 @@ export class MppSessionClient {
      * signs anything.
      */
     const createGuardedCredential: GuardedCredentialCreator = async (challenge, create) => {
+      if (closed) {
+        throw new RouteDockChannelStateError('session closed')
+      }
       const next = await reserveNextCumulative(challenge)
       try {
+        if (closed) {
+          throw new RouteDockChannelStateError('session closed')
+        }
         if (onSpend) await onSpend(pricing.rate)
+        if (closed) {
+          throw new RouteDockChannelStateError('session closed')
+        }
         return await create(next.toString())
       } catch (err) {
         releaseReservation(next)
@@ -382,6 +421,7 @@ export class MppSessionClient {
     }
 
     const activeSocketTeardowns = new Set<() => void>()
+    const activeStreamControllers = new Set<AbortController>()
 
     // Bound before the handle literal so the transport can be selected inside
     // the SessionHandle (whose `this` is the handle, not this client).
@@ -448,14 +488,25 @@ export class MppSessionClient {
     const maxDurationMs = options?.maxDurationMs ?? DEFAULT_MAX_SESSION_DURATION_MS
     const listeners = new Map<SessionEvent, Set<SessionListener>>()
     let timeoutId: ReturnType<typeof setTimeout> | undefined
-    let closed = false
     let closePromise: Promise<SessionCloseResult> | null = null
+    // A close the provider answered with a terminal 409 (channel already closed
+    // on-chain, or a voucher the provider never verified). Retained so a
+    // retried close() rejects with the same reason instead of sending another
+    // DELETE at a channel that can never settle again (#819).
+    let closeTerminalError: Error | null = null
 
     const closeActiveSockets = (): void => {
       for (const teardown of activeSocketTeardowns) {
         teardown()
       }
       activeSocketTeardowns.clear()
+    }
+
+    const abortActiveStreams = (): void => {
+      for (const controller of activeStreamControllers) {
+        controller.abort(new RouteDockChannelStateError('session closed'))
+      }
+      activeStreamControllers.clear()
     }
 
     const emit = <E extends SessionEvent>(
@@ -498,10 +549,10 @@ export class MppSessionClient {
       openTxHash: null,
 
       /**
-       * Live session snapshot. vouchersIssued and currentCumulative are both
-       * updated by the channel client's onProgress when a voucher is signed, so
-       * a stats() call immediately after a yield always reflects everything
-       * consumed so far, and a retried voucher is never counted twice.
+       * Live session snapshot. `vouchersIssued` counts vouchers signed by this
+       * handle, `resumedCumulative` holds any prior cumulative seeded from
+       * `options.store`, and `currentCumulative` is the combined channel total
+       * that `close()` settles on-chain.
        */
       stats() {
         return {
@@ -509,6 +560,7 @@ export class MppSessionClient {
           // Same conversion as SessionCloseResult.totalPaid so a per-session
           // sub-cap can be compared against stats().currentCumulative directly.
           currentCumulative: (Number(currentCumulative) / 1e7).toFixed(7),
+          resumedCumulative: (Number(resumedCumulativeStroops) / 1e7).toFixed(7),
           channelId: channelFactory,
           openTxHash: null,
         }
@@ -534,6 +586,7 @@ export class MppSessionClient {
         // Buffer the caller's request once per stream so every voucher request
         // and every retry sends the same method/headers/body.
         const prepared = await prepareRequest(options?.request)
+        assertOpen()
 
         // The local daily spend cap is checked inside createGuardedCredential,
         // once per signed voucher, so neither transport charges it up front.
@@ -558,6 +611,7 @@ export class MppSessionClient {
         const concurrency = Math.max(1, options?.concurrency ?? 1)
 
         const abortController = new AbortController()
+        activeStreamControllers.add(abortController)
 
         // Shared fetch-one helper — retries on transient errors. Each call signs
         // at most one cumulative: once its credential exists, every retry
@@ -569,6 +623,7 @@ export class MppSessionClient {
             credential = signed
           })
           return withRetry(async () => {
+            assertOpen()
             const replay = credential !== undefined
             let resp: Response
             try {
@@ -587,6 +642,11 @@ export class MppSessionClient {
                   })
             } catch (err) {
               if (abortController.signal.aborted) {
+                if (closed) {
+                  throw err instanceof RouteDockChannelStateError
+                    ? err
+                    : new RouteDockChannelStateError('session closed', { cause: err })
+                }
                 throw err
               }
               throw wrapMppError(err, 'Voucher request')
@@ -615,6 +675,9 @@ export class MppSessionClient {
             try {
               return await resp.json()
             } catch (cause) {
+              if (closed && abortController.signal.aborted) {
+                throw new RouteDockChannelStateError('session closed', { cause })
+              }
               throw new RouteDockChannelStateError(
                 `Voucher response was not valid JSON (HTTP ${resp.status})`,
                 { cause },
@@ -636,6 +699,7 @@ export class MppSessionClient {
               yield data
             }
           } finally {
+            activeStreamControllers.delete(abortController)
             abortController.abort()
           }
         } else {
@@ -658,6 +722,7 @@ export class MppSessionClient {
               // session neither yields nor queues a new doFetch().
               assertOpen()
               const data = await queue.shift()!
+              assertOpen()
               // Replenish the window immediately after draining one slot.
               const p = doFetch()
               p.catch(() => {})
@@ -665,6 +730,7 @@ export class MppSessionClient {
               yield data
             }
           } finally {
+            activeStreamControllers.delete(abortController)
             abortController.abort()
             // Bound cleanup so hanging requests cannot stall consumer loop indefinitely
             let timer: ReturnType<typeof setTimeout> | undefined
@@ -687,18 +753,25 @@ export class MppSessionClient {
       },
 
       close(): Promise<SessionCloseResult> {
-        // Cancel the lifetime guard and tear down any open WebSockets right away
-        // so no new vouchers are signed while the settlement request is running.
+        // Cancel the lifetime guard and tear down any open WebSockets or
+        // in-flight HTTP stream requests right away so no new vouchers are
+        // signed while the settlement request is running.
         clearSessionTimer()
         closed = true
         closeActiveSockets()
+        abortActiveStreams()
 
         // Idempotent close: return the in-flight or already-resolved settlement
         // promise so duplicate, concurrent, or post-auto-close calls never send
         // a second DELETE against an already-settled channel (#726).
         if (closePromise) return closePromise
+        // Terminal close failure: replay it rather than re-DELETE (#819).
+        if (closeTerminalError) return Promise.reject(closeTerminalError)
 
         const runClose = async (): Promise<SessionCloseResult> => {
+          const settledCumulative = currentCumulative
+          const settledVouchersIssued = vouchersIssued
+
           const { rpc: rpcMod, Contract, nativeToScVal, TransactionBuilder, BASE_FEE } =
             await import('@stellar/stellar-sdk')
           const rpcUrl = network === 'testnet'
@@ -725,7 +798,7 @@ export class MppSessionClient {
                 .addOperation(
                   contract.call(
                     'prepare_commitment',
-                    nativeToScVal(currentCumulative, { type: 'i128' }),
+                    nativeToScVal(settledCumulative, { type: 'i128' }),
                   ),
                 )
                 .setTimeout(30)
@@ -765,7 +838,7 @@ export class MppSessionClient {
                 method: 'DELETE',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                  amount: currentCumulative.toString(),
+                  amount: settledCumulative.toString(),
                   signature: bytesToHex(signature),
                 }),
               })
@@ -785,6 +858,22 @@ export class MppSessionClient {
                   closeResp,
                 )
               }
+
+              // 409 Conflict is terminal, not retryable: the provider already
+              // considers this channel closed (or refuses the amount because a
+              // higher verified voucher exists). Surface the provider's reason
+              // and stop — retrying can never succeed (#819).
+              if (closeResp.status === 409) {
+                const detail = await readCloseErrorDetail(closeResp)
+                const err = new RouteDockChannelStateError(
+                  detail
+                    ? `Channel close rejected: ${detail}`
+                    : 'Channel close rejected: HTTP 409',
+                )
+                closeTerminalError = err
+                throw err
+              }
+
               throw new RouteDockChannelStateError(
                 `Channel close failed: HTTP ${closeResp.status}`,
               )
@@ -808,11 +897,11 @@ export class MppSessionClient {
             return { closeTxHash, body }
           }, retryPolicy)
 
-          const totalPaid = (Number(currentCumulative) / 1e7).toFixed(7)
+          const totalPaid = (Number(settledCumulative) / 1e7).toFixed(7)
           return {
             closeTxHash: closeData.closeTxHash,
             totalPaid,
-            vouchersIssued,
+            vouchersIssued: settledVouchersIssued,
           }
         }
 

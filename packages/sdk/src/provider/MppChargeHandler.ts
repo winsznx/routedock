@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express'
 import { stellar } from '@stellar/mpp/charge/server'
-import { Mppx, Request as MppxRequest } from 'mppx/server'
+import { Mppx } from 'mppx/server'
 import type { RouteDockManifest } from '../types.js'
 import { resolvePayee } from '../internal/payee.js'
 import { extractPayerAddress } from './payer.js'
@@ -15,6 +15,8 @@ import {
   type SeenTxStore,
 } from './SeenTxStore.js'
 import { resolveAssetContract } from '../internal/assetUtils.js'
+import { filterReplayHeaders, pickPaymentHeaders } from './internal/paymentHeaders.js'
+import { toBodylessFetchRequest } from './internal/nodeFetchRequest.js'
 
 type Network = 'testnet' | 'mainnet'
 
@@ -130,17 +132,16 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
           return
         }
         if (replayCheck.kind === 'replay') {
-          if (replayCheck.record.headers) {
-            for (const [k, val] of Object.entries(replayCheck.record.headers)) {
-              res.setHeader(k, val)
-            }
+          for (const [k, val] of Object.entries(filterReplayHeaders(replayCheck.record.headers))) {
+            res.setHeader(k, val)
           }
           next()
           return
         }
       }
 
-      const fetchReq = MppxRequest.fromNodeListener(req, res)
+      // Never hand mppx the live body stream: the route's parser still needs it.
+      const fetchReq = toBodylessFetchRequest(req, res)
       // `mppx['stellar/charge']` — method key is `name/intent`
       const handler = (
         mppx as unknown as {
@@ -164,16 +165,15 @@ export function createMppChargeHandler(opts: MppChargeHandlerOptions): RequestHa
         return
       }
 
-      // status 200 — payment verified
-      const receipt = result.withReceipt!(new Response(''))
-      const receiptHeaders: Record<string, string> = {}
-      receipt.headers.forEach((v: string, k: string) => {
-        res.setHeader(k, v)
-        receiptHeaders[k] = v
-      })
+      // status 200 — payment verified. Copy only the payment headers: the
+      // placeholder Response carries a Content-Type that would override the
+      // route's own (#830).
+      const receipt = result.withReceipt!(new Response(null))
+      const receiptHeaders = pickPaymentHeaders(receipt.headers)
+      for (const [k, v] of Object.entries(receiptHeaders)) res.setHeader(k, v)
 
       // Extract tx hash from receipt headers if available
-      const receiptHeader = receipt.headers.get('payment-receipt')
+      const receiptHeader = receiptHeaders['payment-receipt']
       let reference: string | undefined
       if (receiptHeader) {
         try {

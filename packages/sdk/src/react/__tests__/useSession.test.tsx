@@ -331,4 +331,31 @@ describe('useSession', () => {
       vouchersIssued: 2,
     })
   })
+
+  it('surfaces seeded currentCumulative and resumedCumulative immediately after open() on a resumed session (#818)', async () => {
+    const client = makeClient()
+    const mock = createMockSession()
+    mock.setStats(0, '0.0005000')
+    mock.handle.stats = () => ({
+      vouchersIssued: 0,
+      currentCumulative: '0.0005000',
+      resumedCumulative: '0.0005000',
+      channelId: 'C123',
+      openTxHash: null,
+    })
+    client.openSession = async () => mock.handle
+
+    const { result } = renderHook(() => useSession('https://x.test/stream'), {
+      wrapper: wrapper(client),
+    })
+
+    await act(async () => {
+      await result.current.open()
+    })
+
+    assert.equal(result.current.status, 'open')
+    assert.equal(result.current.vouchers, 0)
+    assert.equal(result.current.cumulative, '0.0005000')
+    assert.equal(result.current.resumedCumulative, '0.0005000')
+  })
 })

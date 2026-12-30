@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@changesets/changelog-github": "^1.0.1",
-    "tsx": "^4.22.4",
+    "tsx": "^4.23.16",
     "typescript": "^5.4.5"
   },
   "dependencies": {

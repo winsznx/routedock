@@ -224,6 +224,13 @@ export interface PaymentResult {
   mode: PaymentMode
   /** Amount paid in the payment asset (decimal string) */
   amount: string
+  /**
+   * Whether this call was a real payment. Both `X402Client` and
+   * `MppChargeClient` set it: `true` after a signed payment, `false` when a 2xx
+   * answered without a payment challenge (a free path). `RouteDockClient`
+   * releases the spend reservation only when this is `false`.
+   */
+  paid?: boolean
   /** Unix timestamp (ms) when the payment completed */
   timestamp: number
 }
@@ -302,9 +309,15 @@ export interface EstimateCostResult {
 export interface SessionCloseResult {
   /** On-chain transaction hash for the channel close */
   closeTxHash: string
-  /** Total amount settled across all vouchers (decimal string) */
+  /**
+   * Total cumulative amount settled on-chain (decimal string), including any
+   * prior cumulative amount resumed from {@link SessionOptions.store}.
+   */
   totalPaid: string
-  /** Number of vouchers issued during the session */
+  /**
+   * Number of vouchers issued during this session (excludes vouchers signed in
+   * an earlier session before resuming from a store).
+   */
   vouchersIssued: number
 }
 
@@ -313,15 +326,27 @@ export interface SessionCloseResult {
  * Read at any point during the session — no need to close it first.
  */
 export interface SessionStats {
-  /** Number of vouchers issued so far in this session */
+  /**
+   * Number of vouchers issued so far in this session (excludes vouchers
+   * signed in an earlier session before resuming from a store).
+   */
   vouchersIssued: number
   /**
-   * Cumulative amount authorized across all signed vouchers so far, in
-   * payment-asset decimal units (e.g. "0.0001"). Matches the units of
-   * {@link SessionCloseResult.totalPaid}, so a per-session sub-cap can be
-   * enforced by comparing against it mid-stream.
+   * Cumulative amount authorized across the channel so far (any prior spend
+   * resumed from {@link SessionOptions.store} plus vouchers signed in this
+   * session), in payment-asset decimal units (e.g. "0.0005000"). Matches the
+   * units and total of {@link SessionCloseResult.totalPaid}, so a per-session
+   * sub-cap or settlement check can compare against it directly.
    */
   currentCumulative: string
+  /**
+   * Prior cumulative amount seeded from {@link SessionOptions.store} when
+   * resuming a channel, in payment-asset decimal units (e.g. "0.0005000").
+   * `"0.0000000"` for a fresh session or when no store was supplied.
+   * Subtracting this from `currentCumulative` yields the spend from this
+   * handle's `vouchersIssued`.
+   */
+  resumedCumulative?: string
   /** Stellar channel contract address (C...) */
   channelId: string
   /**
@@ -532,7 +557,7 @@ export interface SessionState {
   /** Monotonically increasing cumulative amount — stored as string to preserve precision */
   cumulative_amount: string
   last_signature: string
-  status: 'open' | 'closing' | 'closed' | 'failed'
+  status: 'open' | 'closing' | 'closed' | 'failed' | 'refunded'
   opened_at: string
   updated_at: string
   settlement_tx_hash: string | null
@@ -543,6 +568,7 @@ export {
   RouteDockError,
   RouteDockManifestError,
   RouteDockTrustlineError,
+  RouteDockInsufficientBalanceError,
   RouteDockNoSupportedModeError,
   RouteDockClientVersionError,
   RouteDockFacilitatorError,

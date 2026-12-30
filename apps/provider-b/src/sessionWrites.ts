@@ -12,6 +12,17 @@ export interface OrphanedSessionInfo {
   reason: 'connection-closed' | 'idle-timeout'
 }
 
+/**
+ * Mirrors the SDK's SessionResumedInfo. Declared locally for the same reason
+ * as the orphan info type above.
+ */
+export interface SessionResumedInfo {
+  cumulativeAmount: string
+  lastSignature: string
+  voucherCount: number
+  reason: 'connection-closed' | 'idle-timeout'
+}
+
 export interface SessionWritersConfig {
   payee: string
   network: string
@@ -28,6 +39,7 @@ export interface SessionWriters {
     signature: string,
   ) => Promise<void>
   onOrphaned: (channelId: string, info: OrphanedSessionInfo) => Promise<void>
+  onSessionResumed: (channelId: string, info: SessionResumedInfo) => Promise<void>
   onSettled: (txHash: string, totalPaid: string, mode: string, payer: string | null) => Promise<void>
 }
 
@@ -107,6 +119,30 @@ export function createSessionWriters(
         .eq('channel_id', channelId)
         .lt('cumulative_amount', info.cumulativeAmount)
       if (amountError) console.error('[supabase] orphan amount update failed:', amountError.message)
+    },
+
+    onSessionResumed: async (channelId, info) => {
+      if (!supabase) return
+
+      // Status-only UPDATE (plus resetting retry bookkeeping): `001_init.sql`
+      // raises from its column-specific `BEFORE UPDATE OF cumulative_amount`
+      // trigger when that column is in the SET list, so the resumed flag must
+      // never carry an amount with it. The `status` guard keeps a row that
+      // already reached `closed` or `failed` (or was refunded) untouched — only
+      // `closing` goes back to `open`. Resetting `reconcile_attempts` ensures
+      // a resumed session gets the full idle window again if later re-flagged.
+      const { error } = await supabase
+        .from('sessions')
+        .update({ status: 'open', reconcile_attempts: 0 })
+        .eq('channel_id', channelId)
+        .eq('status', 'closing')
+      if (error) {
+        console.error('[supabase] session resume update failed:', error.message)
+      } else {
+        console.log(
+          `[supabase] session resumed (was ${info.reason}, ${info.voucherCount} vouchers): ${channelId}`,
+        )
+      }
     },
 
     onSettled: async (txHash, totalPaid, mode, payer) => {

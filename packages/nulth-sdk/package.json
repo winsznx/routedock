@@ -42,13 +42,13 @@
     "check:readme": "node ../../scripts/check-nulth-readme.mjs"
   },
   "dependencies": {
-    "@noble/hashes": "^2.4.0",
+    "@noble/hashes": "^2.5.0",
     "@stellar/stellar-sdk": "^14.6.1"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
     "tsup": "^9.0.0",
-    "tsx": "^4.22.3",
+    "tsx": "^4.23.16",
     "typescript": "^5.4.5"
   },
   "engines": {

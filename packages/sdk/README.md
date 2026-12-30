@@ -154,14 +154,15 @@ const store: SpendStore = {
 }
 ```
 
-**The cap is per wallet, network and asset.** The client passes a scope
-(`${network}:${walletPublicKey}:${asset}`) to the store, and `FileSpendStore`
-keeps one daily accumulator per scope in the file. A testnet demo run therefore
-never counts against a mainnet budget, and two wallets sharing one file each get
-their own cap. A file written by an older version (one bare accumulator) is
-adopted by the first client that reads it, so today's total is kept. A custom
-`SpendStore` may ignore the optional `scope` argument, but then it pools every
-client that uses it into one cap.
+**The cap is per paying account, network and asset.** The client passes a scope
+(`${network}:${payerAddress}:${asset}`) to the store, and `FileSpendStore`
+keeps one daily accumulator per scope in the file. `payerAddress` is the wallet
+public key normally, or the vault contract in `agent-vault` / `nulth` custody
+modes. A testnet demo run therefore never counts against a mainnet budget, and
+two payers sharing one file each get their own cap. A file written by an older
+version (one bare accumulator) is adopted by the first client that reads it, so
+today's total is kept. A custom `SpendStore` may ignore the optional `scope`
+argument, but then it pools every client that uses it into one cap.
 
 `FileSpendStore` expands a leading `~` to the home directory and resolves the
 path to an absolute one (`store.filePath`), so `~/.routedock/spend.json` works
@@ -186,6 +187,15 @@ const client = new RouteDockClient({
 })
 ```
 
+- **`wallet` is the fee payer only.** The vault contract pays, so the balance
+  preflight and the local spend cap follow the vault, not the fee-payer key. A
+  funded fee-payer account with no USDC trustline is the normal setup; the
+  client does not ask it to hold USDC. Before signing, it simulates the asset
+  SAC's `balance(vault)` and throws `RouteDockInsufficientBalanceError` when the
+  vault cannot cover the price, without consuming local spend budget.
+- **Spend cap scope.** Existing vault users get a fresh accumulator under the
+  new payer-based scope key (`${network}:${vaultContract}:${asset}`) after
+  upgrading; earlier spend recorded under the fee-payer key is not carried over.
 - **x402 only.** `mpp-charge` and `mpp-session` / `mpp-session-ws` throw a clear
   error: the session channel address is not on the vault allowlist and the vault
   rejects create-contract contexts.
@@ -196,6 +206,27 @@ const client = new RouteDockClient({
   `vault_session_expired` (`#3`), `vault_daily_cap_exceeded` (`#4`),
   `vault_payee_not_allowed` (`#5`) or `vault_frozen` (`#9`).
 
+**Which facilitators accept agent-vault payments.** The vault's `__check_auth`
+publishes a `payment_authorized` event next to the asset's `transfer`, so the
+simulation of a vault payment carries one event that is not a transfer.
+
+| Facilitator | Vault payer (`C...`) |
+| --- | --- |
+| RouteDock local facilitator (testnet, or mainnet without `facilitatorApiKey`) | Accepted. Events emitted by the payer contract itself are ignored. Everything else is checked as before: exactly one `transfer`, emitted by the asset contract, with the expected from, to and amount. An event from any third contract is refused. |
+| `@x402/stellar` `ExactStellarScheme` used directly | Refused: `invalid_exact_stellar_payload_event_not_transfer`. |
+| OpenZeppelin hosted facilitator (`https://channels.openzeppelin.com/x402`, used on mainnet when `facilitatorApiKey` is set) | Refused: `invalid_exact_stellar_payload_event_not_transfer`. Its verifier refuses any non-transfer contract event (`relayer-plugin-x402-facilitator`, `src/stellar/utils.ts`, checked at commit `310480b`, 2026-11-03). |
+
+A mainnet provider that wants to take vault payments has to leave
+`facilitatorApiKey` unset, so the local facilitator settles with the payee key.
+
+Fee limit: the local facilitator pays up to 50,000 stroops for a `G...` payer
+(the upstream default, unchanged) and up to 1,000,000 stroops (0.1 XLM) for a
+contract payer. Using mainnet's fee settings, a typical vault payment costs about
+30,000 stroops. About once a month (every ~500,000 ledgers), one payment also
+extends the vault instance's and the payee allowlist entry's TTL, and that
+payment costs about 330,000 stroops. The 1,000,000 limit leaves room for rent
+to rise as network state grows.
+
 ## Provider Usage
 
 ```ts
@@ -204,7 +235,7 @@ import { routedock } from '@routedock/routedock/provider'
 
 const app = express()
 
-app.use('/price', routedock({
+app.use(routedock({
   modes: ['x402', 'mpp-charge'],
   pricing: { x402: '0.001', 'mpp-charge': '0.0008' },
   asset: 'USDC',
@@ -217,14 +248,29 @@ app.use('/price', routedock({
     console.log(`settled: ${mode} ${amount} USDC — ${txHash}`)
   },
 }))
+app.get('/price', (_req, res) => res.json({ price: '42' }))
 ```
+
+Mount the middleware at the app root. Clients fetch `/.well-known/routedock.json` from the provider's origin, and the middleware only serves it when the request reaches it at that exact path. The Express middleware answers `/health` the same way. The Hono adapter has no `/health` route.
+
+### Request bodies and response types
+
+The payment middleware never reads the request body. It verifies the payment from the method, URL and headers only, and leaves the body stream untouched for whatever parses it next, so paid `POST` routes get their input whatever the mounting order:
+
+- **Express:** `express.json()`, `express.raw()`, `multer` and other parsers work mounted before or after `routedock()`. Mounting them after it means unpaid requests are rejected without being parsed.
+- **Fastify:** `routedockFastify` runs in an `onRequest` hook, before Fastify parses the body, so register content-type parsers as usual (`addContentTypeParser` included); the route sees `request.body` as it would without payments.
+- **Hono:** read the body in the route with `c.req.json()`, `c.req.formData()` and so on.
+
+The only header a settled payment adds to the route's response is `Payment-Receipt`. The route keeps full control of `Content-Type` and `Content-Length`: `res.json()` and Fastify's object serialization send `application/json`, and a route that sets its own type keeps it, on a first payment and on an idempotent replay alike.
+
+The `mpp-session` close (`DELETE`) is answered by the middleware itself. It reads its `{ amount, signature }` JSON body from `req.body` when a parser ran first, or from the request stream when none did.
 
 ## Session Lifecycle Hooks
 
 For `mpp-session` mode, the middleware exposes three hooks that fire at each stage of the payment channel lifecycle:
 
 ```ts
-app.use('/stream', routedock({
+app.use(routedock({
   modes: ['mpp-session'],
   pricing: { 'mpp-session': { rate: '0.0001', channelContract: CHANNEL_CONTRACT } },
   asset: 'USDC',
@@ -260,6 +306,7 @@ app.use('/stream', routedock({
     }).eq('channel_id', channelId)
   },
 }))
+app.get('/stream', (_req, res) => res.json({ price: '42' }))
 ```
 
 | Hook | When it fires | On-chain? |
@@ -283,8 +330,9 @@ Tune the window with `sessionReplay: { windowMs, maxReplays, size }`, or set `ma
 
 ## Running a provider in production
 
-The `routedockHono` defaults — `InMemorySeenTxStore` for `seenTxStore` and
-`Store.memory()` for `sessionStore` — are only safe in a single long-lived
+The defaults on every adapter — `routedockHono`, Express `routedock()`, and
+`routedockFastify()` — are `InMemorySeenTxStore` for `seenTxStore` and
+`Store.memory()` for `sessionStore`, and are only safe in a single long-lived
 process. Any runtime that can route requests to different isolates or
 processes (Cloudflare Workers, Deno Deploy, Lambda@Edge, or even a
 multi-instance Node deployment) needs the durable stores below, or an agent
@@ -347,6 +395,35 @@ voucher N+1 can land in different isolates entirely.
 > `SupabaseSessionStore` (in `packages/sdk/src/store/SessionStore.ts`), which
 > is a separate interface over the Supabase `sessions` table used for
 > dashboards and reconciliation. Don't confuse the two.
+
+All three adapters accept the same option. For a multi-instance Node
+deployment, pass one shared durable store to every Express and Fastify
+instance:
+
+```ts
+import express from 'express'
+import Fastify from 'fastify'
+import { routedock } from '@routedock/routedock/provider'
+import { routedockFastify } from '@routedock/routedock/provider/fastify'
+import { Store } from '@stellar/mpp/channel/server'
+
+// durableStore is your strongly consistent backend (Postgres, Redis, ...).
+const sessionStore = Store.from({
+  get: (key) => durableStore.get(key),
+  put: (key, value) => durableStore.put(key, value),
+  delete: (key) => durableStore.delete(key),
+})
+
+const app = express()
+app.use(routedock({ ...providerOptions, sessionStore }))
+
+const fastify = Fastify()
+await fastify.register(routedockFastify({ ...providerOptions, sessionStore }))
+```
+
+mppx's channel store expects read-your-writes consistency, so use a strongly
+consistent backend (Postgres, Redis, or a Durable Object) rather than
+eventually consistent object storage.
 
 On Cloudflare Workers, back it with a Durable Object per channel so voucher
 reads and writes serialize through one instance:
@@ -420,13 +497,30 @@ Wire the binding and migration in `wrangler.jsonc`:
 }
 ```
 
-**Limitation:** the Durable Object persists the `@stellar/mpp` channel store
-only. `routedockHono` still tracks `lastCumulativeAmount`, `voucherCount`,
-`lastSignatureHex` and `sessionPayerAddress` in closure scope, so if the
-instance is evicted mid-session those reset, and the close path falls back to
-the client-supplied amount and signature. Moving them into the same durable
-store is tracked separately — check the current state of that work before
-relying on it.
+### Restart and DELETE close safety
+
+All three adapters persist the last voucher they verified to `sessionStore`
+under `routedock:session:voucher:<channelFactory>`: amount, signature, payer,
+voucher count and session-open flag. That write happens only after mppx has
+verified the voucher, so a crafted header cannot overwrite it. After a
+restart, a rebuilt handler reloads the record from the shared store instead of
+starting empty.
+
+The `DELETE` close path is shared across `routedockHono`, Express `routedock()`
+and `routedockFastify()`, and never broadcasts below the highest verified
+voucher:
+
+- mppx's own cumulative entry (`stellar:channel:cumulative:<channelFactory>`)
+  in `sessionStore` is a hard floor. A `DELETE` below it gets HTTP 409 and no
+  `channelClose` call, even when the routedock voucher record is missing.
+- Otherwise the handler closes at the higher of the stored verified record and
+  the client-supplied amount, preferring the provider's verified signature.
+- When neither a verified voucher record nor a stored cumulative entry exists,
+  a positive client-supplied amount is refused with HTTP 409 instead of being
+  trusted. Reconcile the highest signed voucher (for example from
+  `sessions.last_signature`) before closing, or configure a durable
+  `sessionStore` so verified state survives restarts. A body-less `DELETE`
+  with no prior vouchers still answers `{ closeTxHash: null }`.
 
 ### Orphaned sessions and reconciliation
 
@@ -485,6 +579,9 @@ export default {
       supabase,
       network: 'testnet',
       payeeSecretKey: env.STELLAR_PAYEE_SECRET,
+      // Only rows untouched for this long are treated as abandoned. Keep it
+      // above the largest idleTimeoutMs you set. Default 30 minutes.
+      minIdleMs: 30 * 60_000,
       onRecovered: async (channelId, txHash, totalPaid) => {
         console.log(`[reconcile] recovered ${channelId}: ${txHash} (${totalPaid} USDC)`)
       },
@@ -502,6 +599,46 @@ Trigger it on a schedule in `wrangler.jsonc`:
   }
 }
 ```
+
+A flagged session can still come back. The agent's connection drops, it retries,
+and the same channel pays again — so a `closing` row is not proof of
+abandonment. Two things keep a live session from being settled underneath the
+agent: `onSessionResumed` moves the row back to `open` (and resets
+`reconcile_attempts` so it gets the full grace window if re-flagged), and
+`minIdleMs` stops the reconciler from closing a row that was touched recently.
+
+```ts
+app.use('*', routedockHono({
+  // ...
+  idleTimeoutMs: 5 * 60_000,
+  onSessionResumed: async (channelId, info) => {
+    // Never carry cumulative_amount in the same update (see the monotonic
+    // trigger above), and the `status` filter is what keeps closed / failed /
+    // refunded rows untouched.
+    await supabase.from('sessions')
+      .update({ status: 'open', reconcile_attempts: 0 })
+      .eq('channel_id', channelId)
+      .eq('status', 'closing')
+  },
+}))
+```
+
+`onSessionResumed` fires once per orphan flag, on the first verified voucher
+after it, and before `onVoucher` for that voucher. `cumulativeAmount` and
+`lastSignature` describe the resuming voucher, `voucherCount` includes it, and `reason` is what had flagged the
+session (`'connection-closed'` or `'idle-timeout'`). Wired but not handled, a
+throwing callback is logged and reported through `onCallbackError`, and the
+paid request still succeeds.
+
+When `close()` reports that the channel is already closed on-chain, the
+reconciler reads the channel's `withdrawn()` state and settlement events through
+the same Soroban RPC instead of trusting the error wording. A channel that paid
+this payee is marked `closed`, with `settlement_tx_hash` filled when the
+settlement event is still inside RPC event retention. A channel the funder
+refunded is marked `refunded` (migration `010_session_refunded_status.sql`) and
+is not counted as revenue. If the on-chain read fails, the row stays `closing`
+and follows the normal retry/attempt limit. `public_dashboard_stats.total_settled`
+counts only `closed` rows with a non-null `settlement_tx_hash`.
 
 ### Registering in discovery
 
@@ -808,6 +945,8 @@ function ActivityFeed({ channelId }: { channelId: string }) {
 
 For `useRouteDockClient`, scalar config (including `expectedPayee`, `spendCap.endpointCaps`, `retryPolicy` and `vault` string/scalar values) is compared by value; `preSignHook`, `spendStore`, `logger`, `retryPolicy.onRetry`, `retryPolicy.logger` and `vault.agentSecret` (when passed as a `Keypair`) are keyed by identity, so memoize those in the caller to keep the client stable across renders.
 
+When `spendStore` is omitted, `useRouteDockClient` retains a default `InMemorySpendStore` per `(network, wallet)` across client rebuilds within the mounted hook, so changing `expectedPayee`, `logger`, or `endpointCaps` preserves today's accumulated spend. The default cap is still **in-memory per page load**: reloading the page or mounting a separate client tree resets it to zero, so inject a durable `spendStore` (or enforce limits on-chain with `AgentVault`) for anything stronger.
+
 React is a peer dependency — install `react@^18` (or `^19`) in your app.
 
 ---
@@ -863,6 +1002,7 @@ try {
 | `RouteDockSignatureError` | no | Signing or commitment failure |
 | `RouteDockVoucherMonotonicityError` | no | Non-increasing voucher amount |
 | `RouteDockPolicyRejectError` | no | Local spend cap exceeded |
+| `RouteDockInsufficientBalanceError` | no | Vault contract cannot cover the payment amount |
 | `RouteDockChannelStateError` | no | Channel simulate/close invariant violation |
 
 ## Mode Selection Logic

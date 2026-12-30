@@ -248,4 +248,50 @@ describe('SessionHandle.stats()', () => {
       scriptedFetchError = null
     }
   })
+
+  it('seeds stats() from a resumed store before any voucher and tracks new vouchers separately (#818)', async () => {
+    const { Store } = await import('mppx')
+    const store = Store.memory()
+    await store.put(
+      `stellar:channel:client:stellar:testnet:${CHANNEL_CONTRACT}:cumulative`,
+      { amount: '5000' },
+    )
+    scriptedCumulatives = ['6000', '7000']
+    scriptedFetchRejects = false
+
+    const client = new MppSessionClient(Keypair.random(), 'testnet')
+    const handle = await client.openSession(SESSION_URL, buildManifest(), Keypair.random().secret(), {
+      store,
+    })
+
+    // Before any voucher is signed, stats() reflects the stored cumulative while vouchersIssued is 0.
+    const initial = handle.stats()
+    assert.equal(initial.vouchersIssued, 0)
+    assert.equal(initial.currentCumulative, '0.0005000')
+    assert.equal(initial.resumedCumulative, '0.0005000')
+
+    const iter = handle.stream()[Symbol.asyncIterator]()
+    await iter.next()
+    await iter.next()
+
+    const afterTwo = handle.stats()
+    assert.equal(afterTwo.vouchersIssued, 2)
+    assert.equal(afterTwo.currentCumulative, '0.0007000')
+    assert.equal(afterTwo.resumedCumulative, '0.0005000')
+  })
+
+  it('throws RouteDockChannelStateError at open time when resumed store cumulative is corrupt (#818)', async () => {
+    const { Store } = await import('mppx')
+    const store = Store.memory()
+    await store.put(
+      `stellar:channel:client:stellar:testnet:${CHANNEL_CONTRACT}:cumulative`,
+      { amount: 'bad' },
+    )
+
+    const client = new MppSessionClient(Keypair.random(), 'testnet')
+    await assert.rejects(
+      () => client.openSession(SESSION_URL, buildManifest(), Keypair.random().secret(), { store }),
+      (err: unknown) => err instanceof RouteDockChannelStateError && /Stored cumulative/.test(err.message),
+    )
+  })
 })

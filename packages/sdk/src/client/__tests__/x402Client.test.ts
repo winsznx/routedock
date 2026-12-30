@@ -796,6 +796,26 @@ test('X402Client - rejects the top-level payee when pricing.x402.payee overrides
   }
 })
 
+test('X402Client - an unchallenged text/csv 200 is a free response with contentType', async () => {
+  const client = new X402Client(keypair.secret(), 'testnet')
+  const originalFetch = globalThis.fetch
+  const body = 'name,value\nanswer,42'
+
+  globalThis.fetch = (async () =>
+    new Response(body, { status: 200, headers: { 'Content-Type': 'text/csv' } })) as typeof fetch
+
+  try {
+    const result = await client.pay('https://api.test/data', manifest)
+    assert.equal(result.data, body)
+    assert.equal(result.contentType, 'text/csv')
+    assert.equal(result.amount, '0')
+    assert.equal(result.txHash, null)
+    assert.equal(result.paid, false)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('X402Client - reports the amount actually signed, not the manifest price', async (t) => {
   const client = new X402Client(keypair.secret(), 'testnet')
   t.mock.method(x402HTTPClient.prototype, 'createPaymentPayload', async () =>
