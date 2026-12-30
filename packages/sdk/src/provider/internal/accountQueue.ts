@@ -38,16 +38,20 @@ export class SettlementBusyError extends Error {
 export interface AccountQueueOptions {
   /** Longest wait for a free lane before {@link SettlementBusyError}. Default 30 s. */
   waitTimeoutMs?: number
-  /** Longest one run may hold a lane before it is handed on. Default 90 s. */
+  /** Longest one run may hold a lane before it is handed on. Default 80 s. */
   holdTimeoutMs?: number
 }
 
 /** About one ledger: the earliest a busy account can take a new transaction. */
 export const DEFAULT_RETRY_AFTER_SECONDS = 5
-const DEFAULT_WAIT_TIMEOUT_MS = 30_000
-// x402 polls for up to its 60 s maxTimeoutSeconds and @stellar/mpp for up to
-// 30 s, so a healthy run always finishes well inside this.
-const DEFAULT_HOLD_TIMEOUT_MS = 90_000
+export const DEFAULT_WAIT_TIMEOUT_MS = 30_000
+/**
+ * x402 polls for up to its 60 s maxTimeoutSeconds and @stellar/mpp for up to
+ * 30 s, so a healthy run finishes inside this. Wait plus hold (110 s) must stay
+ * under the 120 s settlement claim TTL of #855, so that a claim never expires
+ * while its settlement is still queued or holding an account.
+ */
+export const DEFAULT_HOLD_TIMEOUT_MS = 80_000
 
 interface Waiter {
   keys: ReadonlySet<string>
@@ -96,7 +100,8 @@ async function acquire(keys: string[], waitTimeoutMs: number): Promise<string> {
       if (index !== -1) waiters.splice(index, 1)
       reject(new SettlementBusyError())
     }, waitTimeoutMs)
-    ;(timer as { unref?: () => void }).unref?.()
+    // Not unref'd: a caller is waiting for this outcome, so the event loop
+    // must stay alive until the lane is granted or the wait times out.
     waiters.push(waiter)
   })
 }
@@ -126,6 +131,8 @@ export async function withAnyAccount<T>(
     clearTimeout(holdTimer)
     release(key)
   }
+  // Safe to unref: it only matters to a waiter, and a waiter's own timer keeps
+  // the event loop alive. A stuck run alone should not keep a process up.
   const holdTimer = setTimeout(releaseOnce, options.holdTimeoutMs ?? DEFAULT_HOLD_TIMEOUT_MS)
   ;(holdTimer as { unref?: () => void }).unref?.()
 
@@ -133,6 +140,29 @@ export async function withAnyAccount<T>(
     return await fn(address)
   } finally {
     releaseOnce()
+  }
+}
+
+/**
+ * Queue options for the attempts of one settlement. The wait budget is shared:
+ * every attempt must get its account within `waitTimeoutMs` of the first one
+ * starting, so retries never stretch a settlement past wait plus hold. The
+ * returned function gives the options for the next attempt, or null when the
+ * budget is spent.
+ */
+export function settlementAttemptWindow(
+  options: AccountQueueOptions = {},
+): () => Required<AccountQueueOptions> | null {
+  const waitTimeoutMs = options.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS
+  const holdTimeoutMs = options.holdTimeoutMs ?? DEFAULT_HOLD_TIMEOUT_MS
+  let deadline: number | undefined
+  return () => {
+    if (deadline === undefined) {
+      deadline = Date.now() + waitTimeoutMs
+      return { waitTimeoutMs, holdTimeoutMs }
+    }
+    const remaining = deadline - Date.now()
+    return remaining > 0 ? { waitTimeoutMs: remaining, holdTimeoutMs } : null
   }
 }
 

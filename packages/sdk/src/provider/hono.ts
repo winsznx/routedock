@@ -16,7 +16,6 @@ import { signManifest } from '../manifest/sign.js'
 import { resolvePayee } from '../internal/payee.js'
 import { usdcToUnits } from '../internal/usdc.js'
 import { extractPayerAddress } from './payer.js'
-import { createLocalFacilitator } from './internal/localFacilitator.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import {
   channelAuthorizer,
@@ -42,10 +41,6 @@ import { resolveAssetContract } from '../internal/assetUtils.js'
 import { RouteDockManifestError } from '../errors.js'
 import { readSettleResult } from '../internal/settleResult.js'
 import { recordSessionSettlement } from './internal/vaultSettlement.js'
-import { createLocalX402Settler, type LocalSettlementRetry } from './internal/x402LocalSettlement.js'
-import { createSponsoredCharge, type SponsoredCharge } from './internal/sponsoredCharge.js'
-import { withAccount } from './internal/accountQueue.js'
-import { queueChannelSubmissions } from './internal/channelSubmissions.js'
 import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
 import {
   readStoredCumulative,
@@ -53,6 +48,10 @@ import {
   voucherRecordKey as buildVoucherRecordKey,
 } from './internal/sessionClose.js'
 import { filterReplayHeaders, pickPaymentHeaders } from './internal/paymentHeaders.js'
+import { createLocalX402Settler, type LocalSettlementRetry } from './internal/x402LocalSettlement.js'
+import { createSponsoredCharge, type SponsoredCharge } from './internal/sponsoredCharge.js'
+import { withAccount } from './internal/accountQueue.js'
+import { queueChannelSubmissions } from './internal/channelSubmissions.js'
 import {
   resolveVaultSettlementConfig,
   type VaultSettlementConfig,
@@ -163,8 +162,6 @@ function createX402HonoHandler(opts: RouteDockHonoOptions): MiddlewareHandler {
     settlementSignerSecrets(opts),
     opts.settlementRetry,
   )
-  // Shared with the other adapter: accepts agent-vault (C...) payers (#831).
-  const localFacilitator = createLocalFacilitator([signer])
 
   let ozServer: x402ResourceServer | null = null
   if (useOzFacilitator) {
@@ -924,13 +921,17 @@ function createMppSessionHandlerState(
 
         let closeTxHash: string
         try {
-          closeTxHash = await channelClose({
-            channel: sessionPricing.channelFactory,
-            amount: closeAmount,
-            signature: hexToBytes(closeSig),
-            feePayer: channelAuthorizer(payeeKeypair),
-            network: networkId,
-          })
+          // The close is submitted from the payee account: queue it with the
+          // other settlements from that account (#834).
+          closeTxHash = await withAccount(opts.network, payeeKeypair.publicKey(), () =>
+            channelClose({
+              channel: sessionPricing.channelFactory,
+              amount: closeAmount,
+              signature: hexToBytes(closeSig),
+              feePayer: channelAuthorizer(payeeKeypair),
+              network: networkId,
+            }),
+          )
         } catch (err) {
           if (isChannelAlreadyClosed(err)) {
             // Closed on-chain but this handler holds no settlement hash for it
@@ -952,17 +953,6 @@ function createMppSessionHandlerState(
           throw err
         }
 
-        // The close is submitted from the payee account: queue it with the
-        // other settlements from that account (#834).
-        const closeTxHash = await withAccount(opts.network, payeeKeypair.publicKey(), () =>
-          channelClose({
-            channel: sessionPricing.channelFactory,
-            amount: closeAmount,
-            signature: hexToBytes(closeSig),
-            feePayer: channelAuthorizer(payeeKeypair),
-            network: networkId,
-          }),
-        )
         // Remember the settlement before responding, so a DELETE arriving
         // right behind this one replays it instead of re-closing.
         closedRecord = { closeTxHash, amount: closeAmount, closedAt: Date.now() }

@@ -1,7 +1,12 @@
 import { Keypair } from '@stellar/stellar-sdk'
 import { stellar } from '@stellar/mpp/charge/server'
 import { Credential, type Method } from 'mppx'
-import { SettlementBusyError, withAnyAccount, DEFAULT_RETRY_AFTER_SECONDS } from './accountQueue.js'
+import {
+  DEFAULT_RETRY_AFTER_SECONDS,
+  SettlementBusyError,
+  settlementAttemptWindow,
+  withAnyAccount,
+} from './accountQueue.js'
 import type { LocalSettlementRetry } from './x402LocalSettlement.js'
 
 export interface SponsoredChargeOptions {
@@ -82,18 +87,18 @@ export function createSponsoredCharge(opts: SponsoredChargeOptions): SponsoredCh
   const verify = async (parameters: VerifyParameters) => {
     const challengeId = (parameters as { credential?: { challenge?: { id?: string } } }).credential
       ?.challenge?.id
+    const nextAttempt = settlementAttemptWindow(opts.retry)
     let lastError: unknown
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt > 0) await sleep(delays[Math.min(attempt - 1, delays.length - 1)]!)
+      const queue = nextAttempt()
+      if (!queue) break
       try {
         return await withAnyAccount(
           opts.accountNetwork,
           addresses,
           (address) => methods.get(address)!.verify(parameters),
-          {
-            ...(opts.retry?.waitTimeoutMs !== undefined ? { waitTimeoutMs: opts.retry.waitTimeoutMs } : {}),
-            ...(opts.retry?.holdTimeoutMs !== undefined ? { holdTimeoutMs: opts.retry.holdTimeoutMs } : {}),
-          },
+          queue,
         )
       } catch (err) {
         if (err instanceof SettlementBusyError) {

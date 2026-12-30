@@ -1,13 +1,17 @@
-import { ExactStellarScheme as ExactStellarFacilitatorScheme } from '@x402/stellar/exact/facilitator'
 import { createEd25519Signer } from '@x402/stellar'
 import type { Network as X402Network } from '@x402/core/types'
-import { SettlementBusyError, withAnyAccount, DEFAULT_RETRY_AFTER_SECONDS } from './accountQueue.js'
+import {
+  DEFAULT_RETRY_AFTER_SECONDS,
+  SettlementBusyError,
+  settlementAttemptWindow,
+  withAnyAccount,
+} from './accountQueue.js'
+import { createLocalFacilitator, type LocalFacilitator } from './localFacilitator.js'
 
-type Facilitator = ExactStellarFacilitatorScheme
-type VerifyPayload = Parameters<Facilitator['verify']>[0]
-type Requirements = Parameters<Facilitator['verify']>[1]
-type SettleResponse = Awaited<ReturnType<Facilitator['settle']>>
-type VerifyResponse = Awaited<ReturnType<Facilitator['verify']>>
+type VerifyPayload = Parameters<LocalFacilitator['verify']>[0]
+type Requirements = Parameters<LocalFacilitator['verify']>[1]
+type SettleResponse = Awaited<ReturnType<LocalFacilitator['settle']>>
+type VerifyResponse = Awaited<ReturnType<LocalFacilitator['verify']>>
 
 /**
  * Settle failure reasons that come from the settlement account, not from the
@@ -27,9 +31,12 @@ export interface LocalSettlementRetry {
   attempts?: number
   /** Delay before each retry, in ms; the last value repeats. Default 500, 1500. */
   delaysMs?: readonly number[]
-  /** Longest wait for a free settlement account. Default 30 s. */
+  /**
+   * Longest wait for a free settlement account, counted from the first attempt
+   * and shared by every retry. Default 30 s.
+   */
   waitTimeoutMs?: number
-  /** Longest one settlement may hold its account. Default 90 s. */
+  /** Longest one settlement may hold its account. Default 80 s. */
   holdTimeoutMs?: number
 }
 
@@ -55,7 +62,9 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
  * account, and settlements go through the process-wide account queue, so no
  * two submissions from one account overlap. Every facilitator is built with
  * all the signers, so its safety checks (a signer can never be the payer or
- * appear in the payment's authorization) cover every account.
+ * appear in the payment's authorization) cover every account. They come from
+ * `createLocalFacilitator`, so agent-vault (C...) payers settle from any
+ * signer (#831).
  */
 export function createLocalX402Settler(
   network: string,
@@ -65,13 +74,10 @@ export function createLocalX402Settler(
 ): LocalX402Settler {
   const signers = signerSecrets.map((secret) => createEd25519Signer(secret, caip2))
   const addresses = signers.map((signer) => signer.address)
-  const facilitators = new Map<string, Facilitator>(
+  const facilitators = new Map<string, LocalFacilitator>(
     addresses.map((address) => [
       address,
-      new ExactStellarFacilitatorScheme(signers, {
-        areFeesSponsored: true,
-        selectSigner: () => address,
-      }),
+      createLocalFacilitator(signers, { selectSigner: () => address }),
     ]),
   )
   const verifier = facilitators.get(addresses[0]!)!
@@ -82,19 +88,19 @@ export function createLocalX402Settler(
     addresses,
     verify: (payload, requirements) => verifier.verify(payload as VerifyPayload, requirements),
     async settle(payload, requirements) {
+      const nextAttempt = settlementAttemptWindow(retry)
       let reason = 'settlement accounts busy'
       for (let attempt = 0; attempt < attempts; attempt++) {
         if (attempt > 0) await sleep(delays[Math.min(attempt - 1, delays.length - 1)]!)
+        const queue = nextAttempt()
+        if (!queue) break
         let result: SettleResponse
         try {
           result = await withAnyAccount(
             network,
             addresses,
             (address) => facilitators.get(address)!.settle(payload as VerifyPayload, requirements),
-            {
-              ...(retry.waitTimeoutMs !== undefined ? { waitTimeoutMs: retry.waitTimeoutMs } : {}),
-              ...(retry.holdTimeoutMs !== undefined ? { holdTimeoutMs: retry.holdTimeoutMs } : {}),
-            },
+            queue,
           )
         } catch (err) {
           if (err instanceof SettlementBusyError) {

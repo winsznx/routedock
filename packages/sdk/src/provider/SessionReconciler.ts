@@ -185,19 +185,12 @@ export async function reconcileAbandonedSessions(
         const closeTxHash = await withAccount(opts.network, payeeKeypair.publicKey(), () =>
           closeFn({
             channel: channelId,
-            amount: closeAmount,
+            amount: resolvedCloseAmount,
             signature: closeSig,
             feePayer: channelAuthorizer(payeeKeypair),
             network: networkId as 'stellar:testnet' | 'stellar:pubnet',
           }),
         )
-        const closeTxHash = await closeFn({
-          channel: channelId,
-          amount: resolvedCloseAmount,
-          signature: closeSig,
-          feePayer: channelAuthorizer(payeeKeypair),
-          network: networkId as 'stellar:testnet' | 'stellar:pubnet',
-        })
 
         // Mark session as recovered
         const totalPaid = (Number(resolvedCloseAmount) / 1e7).toFixed(7)

@@ -1,7 +1,14 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { SettlementBusyError, withAccount, withAnyAccount } from '../internal/accountQueue.js'
+import {
+  DEFAULT_HOLD_TIMEOUT_MS,
+  DEFAULT_WAIT_TIMEOUT_MS,
+  SettlementBusyError,
+  settlementAttemptWindow,
+  withAccount,
+  withAnyAccount,
+} from '../internal/accountQueue.js'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -80,5 +87,19 @@ describe('accountQueue', () => {
     await holder
     // The timed-out waiter left the queue: the lane is free again.
     assert.equal(await withAccount('testnet', account, async () => 'free', { waitTimeoutMs: 30 }), 'free')
+  })
+
+  it('shares one wait budget between the attempts of a settlement', async () => {
+    const next = settlementAttemptWindow({ waitTimeoutMs: 60, holdTimeoutMs: 10 })
+    assert.deepEqual(next(), { waitTimeoutMs: 60, holdTimeoutMs: 10 })
+    await sleep(20)
+    const second = next()
+    assert.ok(second && second.waitTimeoutMs < 60, 'a retry only gets what is left')
+    await sleep(60)
+    assert.equal(next(), null, 'no attempt starts once the budget is spent')
+  })
+
+  it('finishes a settlement within the 120 s settlement claim TTL', () => {
+    assert.ok(DEFAULT_WAIT_TIMEOUT_MS + DEFAULT_HOLD_TIMEOUT_MS < 120_000)
   })
 })

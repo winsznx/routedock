@@ -1,6 +1,4 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express'
-import { Mppx, Request as MppxRequest } from 'mppx/server'
-import { stellar } from '@stellar/mpp/charge/server'
 import { Mppx } from 'mppx/server'
 import type { RouteDockManifest } from '../types.js'
 import { resolvePayee } from '../internal/payee.js'
@@ -16,10 +14,10 @@ import {
   type SeenTxStore,
 } from './SeenTxStore.js'
 import { resolveAssetContract } from '../internal/assetUtils.js'
-import { createSponsoredCharge, type SponsoredCharge } from './internal/sponsoredCharge.js'
-import type { LocalSettlementRetry } from './internal/x402LocalSettlement.js'
 import { filterReplayHeaders, pickPaymentHeaders } from './internal/paymentHeaders.js'
 import { toBodylessFetchRequest } from './internal/nodeFetchRequest.js'
+import { createSponsoredCharge, type SponsoredCharge } from './internal/sponsoredCharge.js'
+import type { LocalSettlementRetry } from './internal/x402LocalSettlement.js'
 
 type Network = 'testnet' | 'mainnet'
 

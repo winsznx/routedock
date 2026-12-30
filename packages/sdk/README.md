@@ -387,9 +387,9 @@ app.use(routedock({
 ```
 
 - **What they do.** Signer accounts only submit the transaction and pay its fee. Payments still go to the manifest payee, `payTo` doesn't change, and the manifest is still signed by the payee key. The x402 payment requirements list every signer in `extra.facilitatorAddresses`.
-- **Funding.** Each signer needs enough XLM for the base reserve plus fees: at most 0.005 XLM per x402 settlement (`maxTransactionFeeStroops`), and whatever the charge transaction bids for mpp-charge. Signers need no USDC trustline.
+- **Funding.** Each signer needs enough XLM for the base reserve plus fees: at most 0.005 XLM per x402 settlement (0.1 XLM when the payer is an agent vault), and whatever the charge transaction bids for mpp-charge. Signers need no USDC trustline.
 - **How many.** Each signer settles one payment per ledger, and holds its account until the transaction is confirmed (about one ledger). For a peak of N payments arriving within one ledger, create N signers. Requests beyond that queue, and they answer 503 only after waiting 30 seconds.
-- **Retries.** If a submission is refused because the sequence number was taken (another process using the same account), the payment is rebuilt on a fresh sequence number and retried. If it still can't be submitted, the response is `503` with `Retry-After`. Nothing reached the chain, so the client resends the same signed payment, which `RouteDockClient` does automatically. A payment that is really invalid still gets a 402.
+- **Retries.** If a submission is refused because the sequence number was taken (another process using the same account), the payment is rebuilt on a fresh sequence number and retried. Every attempt has to get an account within the same 30 seconds. If it still can't be submitted, the response is `503` with `Retry-After`. Nothing reached the chain, so the client resends the same signed payment, which `RouteDockClient` does automatically. A payment that is really invalid still gets a 402.
 - **Validation.** Invalid or repeated signer keys fail at startup. The error names the position in the list, never the key.
 - **Mainnet with `facilitatorApiKey`.** The hosted OpenZeppelin facilitator settles x402 from its own accounts. `settlementSigners` then applies to mpp-charge only.
 
