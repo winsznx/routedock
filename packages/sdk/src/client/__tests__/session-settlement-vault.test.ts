@@ -1,9 +1,10 @@
 /**
  * Client side of per-session settlement vault selection (issue #821).
  *
- * The wallet/payer keypair signs a binding of network, channel and vault; the
- * credential sent to the provider carries that binding plus the payer address
- * so the provider can verify it before recording `session_settled`.
+ * The vault agent keypair (or the wallet keypair when they are the same key)
+ * signs a binding of network, channel and vault; the credential sent to the
+ * provider carries that binding plus the payer address so the provider can
+ * verify it before recording `session_settled`.
  */
 
 import assert from 'node:assert/strict'
@@ -144,7 +145,7 @@ beforeEach(() => {
 })
 
 describe('MppSessionClient: settlement vault binding', () => {
-  it('attaches the payer-signed vault binding and payer address to the voucher credential', async () => {
+  it('attaches the default-signed vault binding and payer address to the voucher credential', async () => {
     const client = new MppSessionClient(payerKeypair, 'testnet', { baseDelayMs: 1 })
     const handle = await client.openSession(
       SESSION_URL,
@@ -177,6 +178,43 @@ describe('MppSessionClient: settlement vault binding', () => {
       ),
       false,
       'the binding must not verify for a different vault',
+    )
+  })
+
+  it('signs the binding with the vault agent key when the wallet key differs', async () => {
+    const vaultAgentKeypair = Keypair.random()
+    const client = new MppSessionClient(payerKeypair, 'testnet', { baseDelayMs: 1 })
+    const handle = await client.openSession(
+      SESSION_URL,
+      buildManifest(),
+      Keypair.random().secret(),
+      {
+        settlementVault: VAULT,
+        settlementVaultAgentSecret: vaultAgentKeypair.secret(),
+      },
+    )
+
+    await handle.stream()[Symbol.asyncIterator]().next()
+
+    const wire = decodeCredential(returnedCredentials[0]!)
+    assert.equal(wire.source, payerKeypair.publicKey(), 'source stays the channel payer')
+    assert.equal(
+      verifySettlementVaultBinding(
+        vaultAgentKeypair.publicKey(),
+        { network: 'testnet', channelId: CHANNEL_CONTRACT, vault: VAULT },
+        wire.payload.settlementVaultSignature,
+      ),
+      true,
+      'the vault agent key must verify the binding',
+    )
+    assert.equal(
+      verifySettlementVaultBinding(
+        payerKeypair.publicKey(),
+        { network: 'testnet', channelId: CHANNEL_CONTRACT, vault: VAULT },
+        wire.payload.settlementVaultSignature,
+      ),
+      false,
+      'the wallet key must not be credited when the agent key signed the binding',
     )
   })
 

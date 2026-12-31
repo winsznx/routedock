@@ -40,14 +40,18 @@ await session.close() // triggers on-chain settlement
 
 To record the session's `session_settled` event on a specific agent vault, pass
 `settlementVault`. The client signs a binding of the network, channel and vault
-with the wallet payer keypair and sends it with the session-open credential; the
-provider verifies the signature and simulates its payee allowlist on that vault
-before recording. Without it, the provider only records when its operator set a
+with the vault's agent keypair (defaulting to the wallet keypair) and sends it
+with the session-open credential; the provider reads the vault's `agent_pubkey()`,
+verifies the signature against that key, and simulates its payee allowlist on
+that vault before recording. If the wallet key is not the vault's registered
+agent key, pass the vault agent secret with `settlementVaultAgentSecret`.
+Without `settlementVault`, the provider only records when its operator set a
 single-tenant `vaultSettlement` override.
 
 ```ts
 const session = await client.openSession('https://provider.example.com/stream/orderbook', {
   settlementVault: 'C...', // optional agent vault contract id
+  settlementVaultAgentSecret: 'S...', // optional; required when wallet key != vault agent_pubkey()
 })
 ```
 
@@ -344,14 +348,15 @@ routedockHono({
 })
 ```
 
-When a session carries a payer-signed `settlementVault`, that per-session vault
-wins and the provider verifies the binding and simulates `allowlist_sub_cap`
-for its payee before recording. The override applies only to sessions that name
-no vault, and the deprecated `AGENT_VAULT_CONTRACT` / `AGENT_VAULT_CONTRACT_ID`
-env vars are used only when `vaultSettlement` is unset. A missing vault, an
-invalid payer signature or a failed allowlist check skips the record with a
-debug log instead of sending a transaction, and error code 17
-(`SettlementAlreadyRecorded`) is treated as idempotent success.
+When a session carries a vault-agent-signed `settlementVault`, that per-session
+vault wins and the provider verifies the binding against the vault's
+`agent_pubkey()` and simulates `allowlist_sub_cap` for its payee before
+recording. The override applies only to sessions that name no vault, and the
+deprecated `AGENT_VAULT_CONTRACT` / `AGENT_VAULT_CONTRACT_ID` env vars are used
+only when `vaultSettlement` is unset. A missing vault, an invalid agent
+signature or a failed allowlist check skips the record with a debug log instead
+of sending a transaction, and error code 17 (`SettlementAlreadyRecorded`) is
+treated as idempotent success.
 
 ## Running a provider in production
 

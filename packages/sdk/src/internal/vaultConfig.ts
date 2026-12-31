@@ -5,8 +5,8 @@ import type { RouteDockLogger } from './logger.js'
  * `session_settled` on an agent vault after a clean mpp-session close.
  *
  * Sessions normally name their own vault with `SessionOptions.settlementVault`
- * (a payer-signed binding carried on the session-open credential), which the
- * provider verifies per session. This option is an override for deployments
+ * (a vault-agent-signed binding carried on the session-open credential), which
+ * the provider verifies per session. This option is an override for deployments
  * serving one agent whose sessions do not name a vault; it is ignored when the
  * session itself names one.
  *

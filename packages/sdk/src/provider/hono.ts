@@ -117,7 +117,7 @@ export interface RouteDockHonoOptions {
    * Record `session_settled` on the agent vault after each clean mpp-session
    * close. `contract` is an explicit single-tenant override used only when
    * the session names no vault; sessions normally pick their vault by sending
-   * a payer-signed `settlementVault` with the session-open credential.
+   * a vault-agent-signed `settlementVault` with the session-open credential.
    * `rpcUrl` overrides the default Soroban RPC endpoint for the configured
    * network. The vault authorizes the record with the payee's own key, so no
    * admin secret is ever held.
@@ -596,7 +596,7 @@ interface MppSessionHandlerState {
   armAbortGuard(c: SignalContext): AbortGuard
 }
 
-/** The last verified voucher: amount, its signature, the payer it named, and any payer-signed vault. */
+/** The last verified voucher: amount, its signature, the payer it named, and any vault-agent-signed vault. */
 interface VerifiedVoucherRecord {
   amount: bigint
   signature: string

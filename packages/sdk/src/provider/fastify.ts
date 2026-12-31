@@ -54,7 +54,7 @@ export interface RouteDockFastifyOptions {
   /**
    * Record `session_settled` on the agent vault after each clean mpp-session
    * close. This is a single-tenant override used only when a session names no
-   * vault; sessions normally select their vault with a payer-signed
+   * vault; sessions normally select their vault with a vault-agent-signed
    * `settlementVault`. Falls back to the deprecated `AGENT_VAULT_CONTRACT`/
    * `AGENT_VAULT_CONTRACT_ID` env vars when unset.
    */

@@ -3,10 +3,10 @@
  *
  * `recordSessionSettlement` is the single resolver every adapter (Express,
  * Fastify, Hono) calls. These tests exercise the resolution rules directly:
- * the vault named on the session-open credential must be signed by the session
- * payer, the provider payee must be allowlisted on it, the config override is
- * single-tenant only, and the vault's SettlementAlreadyRecorded (error #17) is
- * idempotent success.
+ * the vault named on the session-open credential must be signed by the vault's
+ * agent key, the provider payee must be allowlisted on it, the config override
+ * is single-tenant only, and the vault's SettlementAlreadyRecorded (error #17)
+ * is idempotent success.
  */
 
 import { mock, describe, it, beforeEach } from 'node:test'
@@ -42,6 +42,7 @@ interface SimCall {
 
 const state = {
   allowlisted: new Set<string>(),
+  vaultAgentKeys: new Map<string, Keypair>(),
   simCalls: [] as SimCall[],
   rpcCreates: 0,
   preparedTx: null as Transaction | null,
@@ -54,6 +55,7 @@ const state = {
 
 function resetState(): void {
   state.allowlisted = new Set<string>()
+  state.vaultAgentKeys = new Map<string, Keypair>()
   state.simCalls = []
   state.rpcCreates = 0
   state.preparedTx = null
@@ -94,6 +96,14 @@ class MockSorobanServer {
   async simulateTransaction(tx: Transaction): Promise<unknown> {
     const call = decodedInvoke(tx)
     state.simCalls.push({ contractId: call.contractId, fn: call.fn })
+    if (call.fn === 'agent_pubkey') {
+      const agentKey = state.vaultAgentKeys.get(call.contractId) ?? payerKeypair
+      return {
+        result: {
+          retval: nativeToScVal(Buffer.from(agentKey.rawPublicKey()), { type: 'bytes' }),
+        },
+      }
+    }
     return {
       result: {
         retval: state.allowlisted.has(call.contractId)
@@ -175,7 +185,7 @@ function signedVault(overrides: { vault?: string; signer?: Keypair } = {}) {
 describe('recordSessionSettlement — per-session vault resolution', () => {
   beforeEach(resetState)
 
-  it('records on the payer-signed session vault after simulating allowlist_sub_cap', async () => {
+  it('records on the vault-agent-signed session vault after simulating agent_pubkey and allowlist_sub_cap', async () => {
     state.allowlisted = new Set([VAULT_A])
     const { logs, logger } = makeLogger()
 
@@ -186,7 +196,10 @@ describe('recordSessionSettlement — per-session vault resolution', () => {
 
     assert.equal(result.ok, true)
     assert.ok('txHash' in result && result.txHash, 'expected a settlement tx hash')
-    assert.deepEqual(state.simCalls, [{ contractId: VAULT_A, fn: 'allowlist_sub_cap' }])
+    assert.deepEqual(state.simCalls, [
+      { contractId: VAULT_A, fn: 'agent_pubkey' },
+      { contractId: VAULT_A, fn: 'allowlist_sub_cap' },
+    ])
     assert.ok(state.preparedTx, 'a record transaction should have been prepared')
     const call = decodedInvoke(state.preparedTx)
     assert.equal(call.contractId, VAULT_A, 'record must target the session vault')
@@ -201,8 +214,10 @@ describe('recordSessionSettlement — per-session vault resolution', () => {
     assert.equal(logs.filter((line) => line.level === 'error').length, 0)
   })
 
-  it('skips before any RPC when the vault signature is not from the session payer', async () => {
+  it('produces no record transaction for an allowlisted vault signed by a key other than its agent key', async () => {
+    const vaultAgentKeypair = Keypair.random()
     state.allowlisted = new Set([VAULT_A])
+    state.vaultAgentKeys = new Map([[VAULT_A, vaultAgentKeypair]])
     const { logs, logger } = makeLogger()
 
     const result = await recordSessionSettlement(
@@ -215,11 +230,41 @@ describe('recordSessionSettlement — per-session vault resolution', () => {
 
     assert.equal(result.ok, true)
     assert.ok('skipped' in result && result.skipped)
-    assert.equal(state.rpcCreates, 0, 'invalid signature must not reach the RPC')
+    assert.equal(state.rpcCreates, 1)
+    assert.deepEqual(state.simCalls, [{ contractId: VAULT_A, fn: 'agent_pubkey' }])
     assert.equal(state.preparedTx, null)
     assert.equal(state.sentTx, null)
     const debug = logs.find((line) => line.level === 'debug')
-    assert.match(String(debug?.fields?.reason), /not signed by the session payer/)
+    assert.match(String(debug?.fields?.reason), /not signed by the vault agent key/)
+  })
+
+  it('accepts a vault-agent signature when the vault agent key differs from the session payer', async () => {
+    const vaultAgentKeypair = Keypair.random()
+    state.allowlisted = new Set([VAULT_A])
+    state.vaultAgentKeys = new Map([[VAULT_A, vaultAgentKeypair]])
+    const { logger } = makeLogger()
+    const binding = signSettlementVaultBinding(vaultAgentKeypair, {
+      network: 'testnet',
+      channelId: CHANNEL,
+      vault: VAULT_A,
+    })
+
+    const result = await recordSessionSettlement(
+      baseRequest({
+        settlementVault: binding.vault,
+        settlementVaultSignature: binding.signature,
+      }),
+      { logger },
+    )
+
+    assert.equal(result.ok, true)
+    assert.ok('txHash' in result && result.txHash)
+    assert.deepEqual(state.simCalls, [
+      { contractId: VAULT_A, fn: 'agent_pubkey' },
+      { contractId: VAULT_A, fn: 'allowlist_sub_cap' },
+    ])
+    assert.ok(state.preparedTx)
+    assert.equal(decodedInvoke(state.preparedTx).args[1], payerKeypair.publicKey())
   })
 
   it('skips an unsigned session vault claim instead of falling back to the single-tenant override', async () => {
@@ -236,7 +281,7 @@ describe('recordSessionSettlement — per-session vault resolution', () => {
     assert.equal(state.rpcCreates, 0, 'an unsigned claim must not reach the RPC')
     assert.equal(state.preparedTx, null)
     const debug = logs.find((line) => line.level === 'debug')
-    assert.match(String(debug?.fields?.reason), /not signed by the session payer/)
+    assert.match(String(debug?.fields?.reason), /not signed by the vault agent key/)
   })
 
   it('skips without sending when the provider payee is not allowlisted on the session vault', async () => {
@@ -250,7 +295,10 @@ describe('recordSessionSettlement — per-session vault resolution', () => {
 
     assert.equal(result.ok, true)
     assert.ok('skipped' in result && result.skipped)
-    assert.deepEqual(state.simCalls, [{ contractId: VAULT_A, fn: 'allowlist_sub_cap' }])
+    assert.deepEqual(state.simCalls, [
+      { contractId: VAULT_A, fn: 'agent_pubkey' },
+      { contractId: VAULT_A, fn: 'allowlist_sub_cap' },
+    ])
     assert.equal(state.preparedTx, null, 'no record transaction may be prepared')
     assert.equal(state.sentTx, null)
     const debug = logs.find((line) => line.level === 'debug')
@@ -284,7 +332,7 @@ describe('recordSessionSettlement — per-session vault resolution', () => {
     assert.equal(decodedInvoke(state.preparedTx).contractId, VAULT_B)
   })
 
-  it('prefers the payer-signed session vault over the single-tenant override', async () => {
+  it('prefers the vault-agent-signed session vault over the single-tenant override', async () => {
     state.allowlisted = new Set([VAULT_A])
     const { logger } = makeLogger()
 

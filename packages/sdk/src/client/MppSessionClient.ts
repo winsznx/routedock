@@ -253,13 +253,28 @@ export class MppSessionClient {
         `settlementVault must be a valid Soroban contract id (C...): ${settlementVault}`,
       )
     }
-    const settlementVaultBinding = settlementVault
-      ? signSettlementVaultBinding(agentKeypair, {
-          network: this.network,
-          channelId: channelFactory,
-          vault: settlementVault,
-        })
-      : null
+    let settlementVaultBinding: ReturnType<typeof signSettlementVaultBinding> | null = null
+    if (settlementVault) {
+      let signer = agentKeypair
+      if (options?.settlementVaultAgentSecret !== undefined) {
+        try {
+          signer =
+            typeof options.settlementVaultAgentSecret === 'string'
+              ? Keypair.fromSecret(options.settlementVaultAgentSecret)
+              : options.settlementVaultAgentSecret
+        } catch (cause) {
+          throw new RouteDockChannelStateError(
+            'settlementVaultAgentSecret must be a valid Stellar secret key (S...) or Keypair',
+            { cause },
+          )
+        }
+      }
+      settlementVaultBinding = signSettlementVaultBinding(signer, {
+        network: this.network,
+        channelId: channelFactory,
+        vault: settlementVault,
+      })
+    }
 
     // ── Per-voucher challenge guard ─────────────────────────────────────────
     // The provider authors the 402 challenge and the channel client signs the

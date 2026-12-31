@@ -48,7 +48,7 @@ export function isVoucherStoreValue(value: unknown): value is VoucherStoreValue 
   return typeof candidate.amount === 'string' && /^\d+$/.test(candidate.amount)
 }
 
-/** The last verified voucher: amount, its signature, the payer it named, and any payer-signed vault. */
+/** The last verified voucher: amount, its signature, the payer it named, and any vault-agent-signed vault. */
 interface VerifiedVoucherRecord {
   amount: bigint
   signature: string
@@ -153,7 +153,7 @@ export interface MppSessionHandlerOptions {
    * Record `session_settled` on the agent vault after each clean close.
    * `contract` is an explicit single-tenant override used only when the
    * session names no vault; sessions normally pick their vault by sending a
-   * payer-signed `settlementVault` with the session-open credential. `rpcUrl`
+   * vault-agent-signed `settlementVault` with the session-open credential. `rpcUrl`
    * overrides the default Soroban RPC endpoint for the configured network.
    * Falls back to the deprecated `AGENT_VAULT_CONTRACT`/
    * `AGENT_VAULT_CONTRACT_ID` env vars when unset.

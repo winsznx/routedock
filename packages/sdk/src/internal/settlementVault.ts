@@ -2,20 +2,20 @@ import { Keypair, StrKey } from '@stellar/stellar-sdk'
 import { base64ToUtf8, bytesToBase64, bytesToHex, hexToBytes, utf8ToBytes } from './encoding.js'
 
 /**
- * Domain-separated message a session payer signs to authorize recording
+ * Domain-separated message the vault's agent key signs to authorize recording
  * `session_settled` on a particular agent vault for a particular channel.
  *
  * The commitment signature only covers `(channel, cumulative amount)`, so the
  * vault choice cannot be folded into it. Binding the network, channel and
- * vault into a second signature by the payer keypair prevents another party
- * from attaching an unrelated vault to someone else's session.
+ * vault into a second signature by the vault's on-chain agent key prevents
+ * another party from attaching an unrelated vault to someone else's session.
  */
 export const SETTLEMENT_VAULT_DOMAIN = 'routedock:settlement-vault:v1'
 
 export interface SettlementVaultBinding {
   /** Agent vault contract id (C...) the session wants `session_settled` recorded on. */
   vault: string
-  /** Hex-encoded ed25519 signature by the session payer over the binding message. */
+  /** Hex-encoded ed25519 signature by the vault agent key over the binding message. */
   signature: string
 }
 
@@ -27,7 +27,7 @@ export interface SettlementVaultBindingParams {
 
 type KeypairBytes = Parameters<Keypair['sign']>[0]
 
-/** Canonical message signed by the session payer to select a vault. */
+/** Canonical message signed by the vault agent key to select a vault. */
 export function settlementVaultMessage(params: SettlementVaultBindingParams): string {
   return [
     SETTLEMENT_VAULT_DOMAIN,
@@ -37,29 +37,34 @@ export function settlementVaultMessage(params: SettlementVaultBindingParams): st
   ].join('\n')
 }
 
-/** Sign a settlement-vault binding with the session payer keypair. */
+/** True for a well-formed hex-encoded ed25519 signature. */
+export function isSettlementVaultSignature(signature: unknown): signature is string {
+  return typeof signature === 'string' && /^[0-9a-fA-F]{128}$/.test(signature)
+}
+
+/** Sign a settlement-vault binding with the vault agent keypair. */
 export function signSettlementVaultBinding(
-  payerKeypair: Keypair,
+  signerKeypair: Keypair,
   params: SettlementVaultBindingParams,
 ): SettlementVaultBinding {
-  const signature = payerKeypair.sign(utf8ToBytes(settlementVaultMessage(params)) as KeypairBytes)
+  const signature = signerKeypair.sign(utf8ToBytes(settlementVaultMessage(params)) as KeypairBytes)
   return { vault: params.vault, signature: bytesToHex(signature) }
 }
 
-/** True only when `signature` is a valid payer signature over this binding. */
+/** True only when `signature` is a valid vault agent signature over this binding. */
 export function verifySettlementVaultBinding(
-  payer: string | null | undefined,
+  signer: string | null | undefined,
   params: SettlementVaultBindingParams,
   signature: unknown,
 ): boolean {
-  if (!payer || !StrKey.isValidEd25519PublicKey(payer)) return false
+  if (!signer || !StrKey.isValidEd25519PublicKey(signer)) return false
   if (!StrKey.isValidContract(params.vault)) return false
-  if (typeof signature !== 'string' || !/^[0-9a-fA-F]{128}$/.test(signature)) return false
+  if (!isSettlementVaultSignature(signature)) return false
   try {
     const signatureBytes = hexToBytes(signature)
     if (signatureBytes.length !== 64) return false
-    const payerKeypair = Keypair.fromPublicKey(payer)
-    return payerKeypair.verify(
+    const signerKeypair = Keypair.fromPublicKey(signer)
+    return signerKeypair.verify(
       utf8ToBytes(settlementVaultMessage(params)) as KeypairBytes,
       signatureBytes as KeypairBytes,
     )
@@ -98,9 +103,9 @@ function toBase64Url(text: string): string {
 }
 
 /**
- * Attach the payer-signed settlement vault and payer address to a serialized
- * mppx credential. Unknown/non-JSON strings are returned unchanged so custom
- * credential transports are never corrupted.
+ * Attach the vault-agent-signed settlement vault and payer address to a
+ * serialized mppx credential. Unknown/non-JSON strings are returned unchanged
+ * so custom credential transports are never corrupted.
  */
 export function attachSettlementVaultToCredential(
   credential: string,

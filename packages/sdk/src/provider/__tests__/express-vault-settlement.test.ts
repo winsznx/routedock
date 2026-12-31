@@ -91,6 +91,7 @@ interface RpcState {
   getAccountCalls: string[]
   simulatedCalls: Array<{ contractId: string; fn: string }>
   allowlistedVaults: Set<string>
+  vaultAgentKeys: Map<string, Keypair>
   preparedTx: Transaction | null
   sentTx: Transaction | null
   sendStatus: 'PENDING' | 'ERROR'
@@ -103,6 +104,7 @@ const rpc: RpcState = {
   getAccountCalls: [],
   simulatedCalls: [],
   allowlistedVaults: new Set(),
+  vaultAgentKeys: new Map(),
   preparedTx: null,
   sentTx: null,
   sendStatus: 'PENDING',
@@ -115,6 +117,7 @@ function resetRpc(): void {
   rpc.getAccountCalls = []
   rpc.simulatedCalls = []
   rpc.allowlistedVaults = new Set()
+  rpc.vaultAgentKeys = new Map()
   rpc.preparedTx = null
   rpc.sentTx = null
   rpc.sendStatus = 'PENDING'
@@ -141,10 +144,19 @@ class MockSorobanServer {
     assert.ok(invoke, 'simulated operation should be a contract call')
     const rawName = invoke.functionName()
     const contractId = Address.fromScAddress(invoke.contractAddress()).toString()
+    const fn = typeof rawName === 'string' ? rawName : Buffer.from(rawName).toString()
     rpc.simulatedCalls.push({
       contractId,
-      fn: typeof rawName === 'string' ? rawName : Buffer.from(rawName).toString(),
+      fn,
     })
+    if (fn === 'agent_pubkey') {
+      const agentKey = rpc.vaultAgentKeys.get(contractId) ?? payerKeypair
+      return {
+        result: {
+          retval: nativeToScVal(Buffer.from(agentKey.rawPublicKey()), { type: 'bytes' }),
+        },
+      }
+    }
     return {
       result: {
         retval: rpc.allowlistedVaults.has(contractId)
@@ -477,7 +489,7 @@ describe('routedock (Express) — vault session settlement on clean close', () =
     }
   })
 
-  it('#given a payer-signed session vault #when the session closes #then the record is built for that vault after an allowlist simulation', async () => {
+  it('#given a vault-agent-signed session vault #when the session closes #then the record is built for that vault after agent_pubkey and allowlist simulations', async () => {
     resetRpc()
     rpc.allowlistedVaults = new Set([VAULT])
 
@@ -497,7 +509,10 @@ describe('routedock (Express) — vault session settlement on clean close', () =
 
       await waitFor(() => rpc.sentTx !== null, 'the session-vault settlement to be sent')
 
-      assert.deepEqual(rpc.simulatedCalls, [{ contractId: VAULT, fn: 'allowlist_sub_cap' }])
+      assert.deepEqual(rpc.simulatedCalls, [
+        { contractId: VAULT, fn: 'agent_pubkey' },
+        { contractId: VAULT, fn: 'allowlist_sub_cap' },
+      ])
       const { contractId, fn, args } = hostCall(rpc.preparedTx!)
       assert.equal(contractId, VAULT)
       assert.equal(fn, 'record_session_settlement')
@@ -513,7 +528,7 @@ describe('routedock (Express) — vault session settlement on clean close', () =
     }
   })
 
-  it('#given a session vault not signed by the payer #when the session closes #then no record transaction is built', async () => {
+  it('#given a session vault not signed by its agent key #when the session closes #then no record transaction is built', async () => {
     resetRpc()
     rpc.allowlistedVaults = new Set([VAULT])
 
@@ -534,7 +549,8 @@ describe('routedock (Express) — vault session settlement on clean close', () =
       assert.equal(res.status, 200)
 
       await new Promise((resolve) => setTimeout(resolve, 100))
-      assert.equal(rpc.urls.length, 0, 'an unverified vault must not reach the RPC')
+      assert.equal(rpc.urls.length, 1)
+      assert.deepEqual(rpc.simulatedCalls, [{ contractId: VAULT, fn: 'agent_pubkey' }])
       assert.equal(rpc.preparedTx, null)
       assert.equal(rpc.sentTx, null)
     } finally {

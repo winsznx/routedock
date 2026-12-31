@@ -16,6 +16,7 @@ import { createSorobanRpcServer } from './vaultRpc.js'
 import type { RouteDockLogger } from '../../internal/logger.js'
 import type { VaultSettlementConfig } from '../../internal/vaultConfig.js'
 import {
+  isSettlementVaultSignature,
   verifySettlementVaultBinding,
   type SettlementVaultBindingParams,
 } from '../../internal/settlementVault.js'
@@ -109,7 +110,7 @@ export interface RecordSessionSettlementRequest {
   payer: string | null
   /** Vault named on the session-open credential, authorized by the payer signature. */
   settlementVault?: string | null | undefined
-  /** Hex ed25519 signature by the session payer over the settlement-vault binding. */
+  /** Hex ed25519 signature by the vault agent key over the settlement-vault binding. */
   settlementVaultSignature?: string | null | undefined
   /** Close amount in stroops. */
   amount: bigint
@@ -197,6 +198,46 @@ export async function isPayeeAllowlisted(
   return native !== null && native !== undefined
 }
 
+/**
+ * Read a vault's registered agent key with a read-only `agent_pubkey()`
+ * simulation. Returns null when the simulation fails or does not return a
+ * 32-byte ed25519 public key.
+ */
+export async function readVaultAgentPublicKey(
+  server: SorobanServer,
+  source: Account,
+  networkPassphrase: string,
+  vaultContractId: string,
+): Promise<string | null> {
+  const vault = new Contract(vaultContractId)
+  const tx = new TransactionBuilder(source, {
+    fee: BASE_FEE,
+    networkPassphrase,
+  })
+    .addOperation(vault.call('agent_pubkey'))
+    .setTimeout(30)
+    .build()
+  const simulation = await server.simulateTransaction(tx)
+  if (rpc.Api.isSimulationError(simulation)) return null
+  const retval = (simulation as { result?: { retval?: Parameters<typeof scValToNative>[0] } })
+    .result?.retval
+  if (!retval) return null
+  let native: unknown
+  try {
+    native = scValToNative(retval)
+  } catch {
+    return null
+  }
+  if (!(native instanceof Uint8Array) || native.length !== 32) return null
+  try {
+    return StrKey.encodeEd25519PublicKey(
+      native as unknown as Parameters<typeof StrKey.encodeEd25519PublicKey>[0],
+    )
+  } catch {
+    return null
+  }
+}
+
 type ConfirmationStatus = 'success' | 'failed' | 'timeout'
 
 /** Poll `getTransaction` until the transaction is included, fails, or the deadline passes. */
@@ -268,8 +309,8 @@ export async function recordSessionSettlement(
     const payee = payeeKeypair.publicKey()
 
     // Resolve the target vault per session: the vault named on the verified
-    // session-open credential, authorized by a payer signature, wins; the
-    // configured contract is only an explicit single-tenant override.
+    // session-open credential, authorized by the vault agent key signature,
+    // wins; the configured contract is only a single-tenant override.
     const sessionVault =
       typeof request.settlementVault === 'string' && request.settlementVault.length > 0
         ? request.settlementVault
@@ -280,13 +321,8 @@ export async function recordSessionSettlement(
       if (!StrKey.isValidContract(sessionVault)) {
         return skip('session settlement vault is not a contract id', { vault: sessionVault })
       }
-      const binding: SettlementVaultBindingParams = {
-        network: request.network,
-        channelId,
-        vault: sessionVault,
-      }
-      if (!verifySettlementVaultBinding(request.payer, binding, request.settlementVaultSignature)) {
-        return skip('session settlement vault is not signed by the session payer', {
+      if (!isSettlementVaultSignature(request.settlementVaultSignature)) {
+        return skip('session settlement vault is not signed by the vault agent key', {
           vault: sessionVault,
         })
       }
@@ -319,6 +355,36 @@ export async function recordSessionSettlement(
     const sourceAccount = await server.getAccount(payee)
 
     if (targetSource === 'session') {
+      let vaultAgentKey: string | null
+      try {
+        vaultAgentKey = await readVaultAgentPublicKey(
+          server,
+          sourceAccount,
+          networkPassphrase,
+          target.contract,
+        )
+      } catch (checkError) {
+        return skip('vault agent key check failed', {
+          vault: target.contract,
+          error: checkError instanceof Error ? checkError.message : String(checkError),
+        })
+      }
+      if (!vaultAgentKey) {
+        return skip('session vault did not return an agent public key', {
+          vault: target.contract,
+        })
+      }
+      const binding: SettlementVaultBindingParams = {
+        network: request.network,
+        channelId,
+        vault: target.contract,
+      }
+      if (!verifySettlementVaultBinding(vaultAgentKey, binding, request.settlementVaultSignature)) {
+        return skip('session settlement vault is not signed by the vault agent key', {
+          vault: target.contract,
+        })
+      }
+
       let allowed: boolean
       try {
         allowed = await isPayeeAllowlisted(

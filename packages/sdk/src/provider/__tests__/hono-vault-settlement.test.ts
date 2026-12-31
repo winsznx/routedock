@@ -88,6 +88,7 @@ interface RpcState {
   getAccountCalls: string[]
   simulatedCalls: Array<{ contractId: string; fn: string }>
   allowlistedVaults: Set<string>
+  vaultAgentKeys: Map<string, Keypair>
   preparedTx: Transaction | null
   preparedTxs: Transaction[]
   sentTx: Transaction | null
@@ -102,6 +103,7 @@ const rpc: RpcState = {
   getAccountCalls: [],
   simulatedCalls: [],
   allowlistedVaults: new Set(),
+  vaultAgentKeys: new Map(),
   preparedTx: null,
   preparedTxs: [],
   sentTx: null,
@@ -116,6 +118,7 @@ function resetRpc(): void {
   rpc.getAccountCalls = []
   rpc.simulatedCalls = []
   rpc.allowlistedVaults = new Set()
+  rpc.vaultAgentKeys = new Map()
   rpc.preparedTx = null
   rpc.preparedTxs = []
   rpc.sentTx = null
@@ -144,10 +147,19 @@ class MockSorobanServer {
     assert.ok(invoke, 'simulated operation should be a contract call')
     const rawName = invoke.functionName()
     const contractId = Address.fromScAddress(invoke.contractAddress()).toString()
+    const fn = typeof rawName === 'string' ? rawName : Buffer.from(rawName).toString()
     rpc.simulatedCalls.push({
       contractId,
-      fn: typeof rawName === 'string' ? rawName : Buffer.from(rawName).toString(),
+      fn,
     })
+    if (fn === 'agent_pubkey') {
+      const agentKey = rpc.vaultAgentKeys.get(contractId) ?? payerKeypair
+      return {
+        result: {
+          retval: nativeToScVal(Buffer.from(agentKey.rawPublicKey()), { type: 'bytes' }),
+        },
+      }
+    }
     return {
       result: {
         retval: rpc.allowlistedVaults.has(contractId)
@@ -447,6 +459,10 @@ describe('routedockHono — vault session settlement on clean close', () => {
     const waits: Promise<unknown>[] = []
     const app = makeApp({ waitUntil: (p) => { waits.push(p) } })
     const secondPayer = Keypair.random()
+    rpc.vaultAgentKeys = new Map([
+      [VAULT, payerKeypair],
+      [OTHER_VAULT, secondPayer],
+    ])
 
     await capturedCommit!({
       payload: {
@@ -477,10 +493,12 @@ describe('routedockHono — vault session settlement on clean close', () => {
     assert.deepEqual(
       rpc.simulatedCalls,
       [
+        { contractId: VAULT, fn: 'agent_pubkey' },
         { contractId: VAULT, fn: 'allowlist_sub_cap' },
+        { contractId: OTHER_VAULT, fn: 'agent_pubkey' },
         { contractId: OTHER_VAULT, fn: 'allowlist_sub_cap' },
       ],
-      'each session vault must be allowlist-simulated before recording',
+      'each session vault must have its agent key and allowlist simulated before recording',
     )
     assert.equal(rpc.preparedTxs.length, 2, 'one record transaction per session')
     const firstCall = hostCall(rpc.preparedTxs[0]!)
@@ -493,7 +511,7 @@ describe('routedockHono — vault session settlement on clean close', () => {
     assert.equal(secondCall.args[1], secondPayer.publicKey())
   })
 
-  it('#given a session vault signed by someone other than the payer #when the session closes #then no record transaction is built', async () => {
+  it('#given a session vault signed by someone other than its agent key #when the session closes #then no record transaction is built', async () => {
     resetRpc()
     rpc.allowlistedVaults = new Set([VAULT])
     const waits: Promise<unknown>[] = []
@@ -516,7 +534,8 @@ describe('routedockHono — vault session settlement on clean close', () => {
     assert.equal(waits.length, 1)
     await waits[0]
 
-    assert.equal(rpc.urls.length, 0, 'an unverified vault must not reach the RPC')
+    assert.equal(rpc.urls.length, 1)
+    assert.deepEqual(rpc.simulatedCalls, [{ contractId: VAULT, fn: 'agent_pubkey' }])
     assert.equal(rpc.preparedTxs.length, 0)
     assert.equal(rpc.sentTx, null)
   })
@@ -541,7 +560,10 @@ describe('routedockHono — vault session settlement on clean close', () => {
     assert.equal(waits.length, 1)
     await waits[0]
 
-    assert.deepEqual(rpc.simulatedCalls, [{ contractId: VAULT, fn: 'allowlist_sub_cap' }])
+    assert.deepEqual(rpc.simulatedCalls, [
+      { contractId: VAULT, fn: 'agent_pubkey' },
+      { contractId: VAULT, fn: 'allowlist_sub_cap' },
+    ])
     assert.equal(rpc.preparedTxs.length, 0, 'not-allowlisted payee must not build a record tx')
     assert.equal(rpc.sentTx, null)
   })
