@@ -18,6 +18,7 @@ import { signManifest } from '../manifest/sign.js'
 import { resolvePayee } from '../internal/payee.js'
 import { usdcToUnits } from '../internal/usdc.js'
 import { extractPayerAddress } from './payer.js'
+import { extractSettlementVaultClaim } from '../internal/settlementVault.js'
 import { createLocalFacilitator } from './internal/localFacilitator.js'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import {
@@ -114,9 +115,12 @@ export interface RouteDockHonoOptions {
   logger?: RouteDockLogger
   /**
    * Record `session_settled` on the agent vault after each clean mpp-session
-   * close. `contract` is the vault's C... id; `rpcUrl` overrides the default
-   * Soroban RPC endpoint for the configured network. The vault authorizes
-   * the record with the payee's own key, so no admin secret is ever held.
+   * close. `contract` is an explicit single-tenant override used only when
+   * the session names no vault; sessions normally pick their vault by sending
+   * a vault-agent-signed `settlementVault` with the session-open credential.
+   * `rpcUrl` overrides the default Soroban RPC endpoint for the configured
+   * network. The vault authorizes the record with the payee's own key, so no
+   * admin secret is ever held.
    */
   vaultSettlement?: VaultSettlementConfig
   /**
@@ -592,11 +596,13 @@ interface MppSessionHandlerState {
   armAbortGuard(c: SignalContext): AbortGuard
 }
 
-/** The last verified voucher: amount, its signature, and the payer it named. */
+/** The last verified voucher: amount, its signature, the payer it named, and any vault-agent-signed vault. */
 interface VerifiedVoucherRecord {
   amount: bigint
   signature: string
   payer: string | null
+  settlementVault: string | null
+  settlementVaultSignature: string | null
 }
 
 function createMppSessionHandlerState(
@@ -662,6 +668,8 @@ function createMppSessionHandlerState(
             amount?: string
             signature?: string
             payer?: string | null
+            settlementVault?: string | null
+            settlementVaultSignature?: string | null
             voucherCount?: number
             sessionOpened?: boolean
           }
@@ -669,7 +677,13 @@ function createMppSessionHandlerState(
       if (!stored || typeof stored.amount !== 'string' || typeof stored.signature !== 'string') {
         return null
       }
-      record = { amount: BigInt(stored.amount), signature: stored.signature, payer: stored.payer ?? null }
+      record = {
+        amount: BigInt(stored.amount),
+        signature: stored.signature,
+        payer: stored.payer ?? null,
+        settlementVault: stored.settlementVault ?? null,
+        settlementVaultSignature: stored.settlementVaultSignature ?? null,
+      }
       if (typeof stored.voucherCount === 'number') {
         voucherCount = stored.voucherCount
       }
@@ -764,7 +778,13 @@ function createMppSessionHandlerState(
     if (record && amount < record.amount) return
 
     const payer = record?.payer ?? extractPayerAddress(credential.source)
-    record = { amount, signature: payload.signature, payer }
+    const vaultClaim = extractSettlementVaultClaim(payload)
+    const existingVault = record?.settlementVault ?? null
+    const settlementVault = existingVault ?? vaultClaim?.vault ?? null
+    const settlementVaultSignature = existingVault
+      ? record?.settlementVaultSignature ?? null
+      : vaultClaim?.signature ?? null
+    record = { amount, signature: payload.signature, payer, settlementVault, settlementVaultSignature }
 
     voucherCount++
     // Voucher activity — this session is alive again.
@@ -785,6 +805,8 @@ function createMppSessionHandlerState(
       amount: record.amount.toString(),
       signature: record.signature,
       payer: record.payer,
+      settlementVault: record.settlementVault,
+      settlementVaultSignature: record.settlementVaultSignature,
       voucherCount,
       sessionOpened: true,
     })
@@ -934,6 +956,8 @@ function createMppSessionHandlerState(
         clearIdleTimer()
 
         const closePayer = record?.payer ?? null
+        const closeVault = record?.settlementVault ?? null
+        const closeVaultSignature = record?.settlementVaultSignature ?? null
 
         if (opts.onSettled) {
           const totalPaid = (Number(closeAmount) / 1e7).toFixed(7)
@@ -950,14 +974,20 @@ function createMppSessionHandlerState(
         // handed to waitUntil when the caller provides one so the runtime
         // keeps the isolate alive until the record lands.
         const vaultConfig = resolveVaultSettlementConfig(opts.vaultSettlement, logger)
-        if (vaultConfig) {
+        if (vaultConfig || closeVault) {
           const settlement = recordSessionSettlement(
             {
-              config: vaultConfig,
+              ...(vaultConfig ? { config: vaultConfig } : {}),
               network: opts.network,
               payeeSecretKey: opts.payeeSecretKey,
               channelId: sessionPricing.channelFactory,
               payer: closePayer,
+              ...(closeVault
+                ? {
+                    settlementVault: closeVault,
+                    settlementVaultSignature: closeVaultSignature,
+                  }
+                : {}),
               amount: closeAmount,
               voucherCount,
             },

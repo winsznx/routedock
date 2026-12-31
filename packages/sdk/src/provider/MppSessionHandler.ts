@@ -20,6 +20,7 @@ import type { Method } from 'mppx'
 import { resolveLogger, type RouteDockLogger } from '../internal/logger.js'
 import { hexToBytes } from '../internal/encoding.js'
 import { isChannelAlreadyClosed } from '../internal/channelCloseErrors.js'
+import { extractSettlementVaultClaim } from '../internal/settlementVault.js'
 import { readJsonBodyOnce, toBodylessFetchRequest } from './internal/nodeFetchRequest.js'
 import {
   readStoredCumulative,
@@ -47,11 +48,13 @@ export function isVoucherStoreValue(value: unknown): value is VoucherStoreValue 
   return typeof candidate.amount === 'string' && /^\d+$/.test(candidate.amount)
 }
 
-/** The last verified voucher: amount, its signature, and the payer it named. */
+/** The last verified voucher: amount, its signature, the payer it named, and any vault-agent-signed vault. */
 interface VerifiedVoucherRecord {
   amount: bigint
   signature: string
   payer: string | null
+  settlementVault: string | null
+  settlementVaultSignature: string | null
 }
 
 /**
@@ -148,9 +151,12 @@ export interface MppSessionHandlerOptions {
   logger?: RouteDockLogger
   /**
    * Record `session_settled` on the agent vault after each clean close.
-   * `contract` is the vault's C... id; `rpcUrl` overrides the default Soroban
-   * RPC endpoint for the configured network. Falls back to the deprecated
-   * `AGENT_VAULT_CONTRACT`/`AGENT_VAULT_CONTRACT_ID` env vars when unset.
+   * `contract` is an explicit single-tenant override used only when the
+   * session names no vault; sessions normally pick their vault by sending a
+   * vault-agent-signed `settlementVault` with the session-open credential. `rpcUrl`
+   * overrides the default Soroban RPC endpoint for the configured network.
+   * Falls back to the deprecated `AGENT_VAULT_CONTRACT`/
+   * `AGENT_VAULT_CONTRACT_ID` env vars when unset.
    */
   vaultSettlement?: VaultSettlementConfig
 }
@@ -215,6 +221,8 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
             amount?: string
             signature?: string
             payer?: string | null
+            settlementVault?: string | null
+            settlementVaultSignature?: string | null
             voucherCount?: number
             sessionOpened?: boolean
           }
@@ -222,7 +230,13 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
       if (!stored || typeof stored.amount !== 'string' || typeof stored.signature !== 'string') {
         return null
       }
-      record = { amount: BigInt(stored.amount), signature: stored.signature, payer: stored.payer ?? null }
+      record = {
+        amount: BigInt(stored.amount),
+        signature: stored.signature,
+        payer: stored.payer ?? null,
+        settlementVault: stored.settlementVault ?? null,
+        settlementVaultSignature: stored.settlementVaultSignature ?? null,
+      }
       if (typeof stored.voucherCount === 'number') {
         voucherCount = stored.voucherCount
       }
@@ -317,7 +331,13 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
     if (record && amount < record.amount) return
 
     const payer = record?.payer ?? extractPayerAddress(credential.source)
-    record = { amount, signature: payload.signature, payer }
+    const vaultClaim = extractSettlementVaultClaim(payload)
+    const existingVault = record?.settlementVault ?? null
+    const settlementVault = existingVault ?? vaultClaim?.vault ?? null
+    const settlementVaultSignature = existingVault
+      ? record?.settlementVaultSignature ?? null
+      : vaultClaim?.signature ?? null
+    record = { amount, signature: payload.signature, payer, settlementVault, settlementVaultSignature }
 
     voucherCount++
     // A verified voucher on a flagged session means the agent is back: the
@@ -336,6 +356,8 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
       amount: record.amount.toString(),
       signature: record.signature,
       payer: record.payer,
+      settlementVault: record.settlementVault,
+      settlementVaultSignature: record.settlementVaultSignature,
       voucherCount,
       sessionOpened: true,
     })
@@ -426,6 +448,8 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
           const closeAmount = decision.amount
           const closeSig = decision.signature
           const closePayer = record?.payer ?? null
+          const closeVault = record?.settlementVault ?? null
+          const closeVaultSignature = record?.settlementVaultSignature ?? null
           const vouchersClosed = voucherCount
           let closeTxHash: string
           try {
@@ -493,14 +517,20 @@ export function createMppSessionHandler(opts: MppSessionHandlerOptions): Request
           // never throws; it logs failures with the tx hash and reason and
           // reports them through onCallbackError.
           const vaultConfig = resolveVaultSettlementConfig(opts.vaultSettlement, logger)
-          if (vaultConfig) {
+          if (vaultConfig || closeVault) {
             await recordSessionSettlement(
               {
-                config: vaultConfig,
+                ...(vaultConfig ? { config: vaultConfig } : {}),
                 network: opts.network,
                 payeeSecretKey: opts.payeeSecretKey,
                 channelId: opts.channelFactory,
                 payer: closePayer,
+                ...(closeVault
+                  ? {
+                      settlementVault: closeVault,
+                      settlementVaultSignature: closeVaultSignature,
+                    }
+                  : {}),
                 amount: closeAmount,
                 voucherCount: vouchersClosed,
               },

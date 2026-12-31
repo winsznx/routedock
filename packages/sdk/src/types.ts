@@ -5,6 +5,7 @@
  * Section 5 of ROUTEDOCK_MASTER.md is the canonical specification.
  */
 import type { Store } from 'mppx'
+import type { Keypair } from '@stellar/stellar-sdk'
 
 export type PaymentMode = 'x402' | 'mpp-charge' | 'mpp-session' | 'mpp-session-ws'
 
@@ -394,6 +395,27 @@ export interface SessionOptions {
    * store to resume such a channel, or close it first.
    */
   store?: Store.Store
+  /**
+   * Optional agent vault contract id (C...) that should receive this session's
+   * `session_settled` record. Sessions are funded from the wallet even when
+   * the client also has a vault, so this is a separate per-session choice.
+   *
+   * The client signs a binding of the network, channel and vault with the
+   * vault's agent keypair (or the wallet keypair when the wallet is the vault's
+   * registered agent key) and sends it on the session-open credential. The
+   * provider reads the named vault's `agent_pubkey()`, verifies the signature
+   * against that key, and checks its own payee is allowlisted on the vault
+   * before recording. Without this option the provider only records when its
+   * operator configured a single-tenant `vaultSettlement` override.
+   */
+  settlementVault?: string
+  /**
+   * Vault agent keypair (S... or Keypair) used to sign the settlement-vault
+   * binding. Required when `settlementVault` is set and the session wallet key
+   * differs from the vault's on-chain `agent_pubkey()`. Defaults to the
+   * session wallet keypair.
+   */
+  settlementVaultAgentSecret?: string | Keypair
 }
 
 /**

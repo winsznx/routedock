@@ -7,7 +7,11 @@ export interface Env {
   STELLAR_PAYEE_ADDRESS: string
   CHANNEL_CONTRACT_ID?: string
   COMMITMENT_PUBLIC_KEY?: string
-  /** Agent vault contract (C...) that records session_settled after a clean close. */
+  /**
+   * Optional single-tenant agent vault contract (C...) that records
+   * session_settled after a clean close when a session names no vault.
+   * Sessions normally select their own vault via the client's `settlementVault`.
+   */
   AGENT_VAULT_CONTRACT_ID?: string
   USDC_ASSET_CONTRACT?: string
   SUPABASE_URL?: string
